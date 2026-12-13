@@ -33,9 +33,9 @@ HOST="""
      return;
    }
    if(req.action==='supported_api_versions') reply({supported_versions:['org.matrix.msc2871','org.matrix.msc2762','org.matrix.msc2876']});
-   else if(req.action==='org.matrix.msc2876.read_events') reply({events:hideHistory?[]:events.slice(-50).reverse()});
+   else if(req.action==='org.matrix.msc2876.read_events') reply({events:hideHistory?[]:events.filter(e=>e.type===req.data.type).slice(-50).reverse()});
    else if(req.action==='send_event') {
-     if(failed){ failed=false; reply({error:{message:'No permission'}}); return; }
+     if(failed && req.data.content.kind==='update'){ failed=false; reply({error:{message:'No permission'}}); return; }
      const event={type:req.data.type,content:req.data.content,sender:'@'+cl.name+':example.test',room_id:room,event_id:'$'+(++id),origin_server_ts:Date.now()};
      events.push(event);
      reply({room_id:room,event_id:event.event_id});
@@ -98,7 +98,13 @@ def main():
           f.locator('#volume').fill(str(v))
           expect(f.locator('video')).to_have_js_property('volume',v/100)
       ready(a); ready(b)
-      assert sorted(page.evaluate('[...clients.values()][0].asked'))==['org.matrix.msc2762.receive.event:'+TYPE,'org.matrix.msc2762.send.event:'+TYPE]
+      asked=set(page.evaluate('[...clients.values()][0].asked'))
+      for typ in (TYPE,TYPE.replace('.v1','.presence.v1')):
+          assert {'org.matrix.msc2762.receive.event:'+typ,'org.matrix.msc2762.send.event:'+typ}<=asked,asked
+      assert {'org.matrix.msc2762.receive.state_event:m.room.member#@a:example.test','org.matrix.msc4039.download_file'}<=asked,asked
+      expect(a.locator('#viewers .avatar')).to_have_count(2)
+      expect(b.locator('#viewers .avatar')).to_have_count(2)
+      expect(b.locator('#viewers .avatar').first).to_have_attribute('title','b · @b:example.test')
       add(a,'one'); expect(b.locator('#count')).to_have_text('1')
       expect(b.locator('#allow')).to_be_visible(); b.locator('#allow').click()
       expect(b.locator('#play')).to_be_enabled()
@@ -107,10 +113,10 @@ def main():
       b.locator('#play').click(); playing(a,False); playing(b,False)
       b.locator('#seek').fill('5')
       expect(a.locator('#elapsed')).to_have_text('0:05')
-      prior=page.evaluate('events.length')
+      prior=page.evaluate('events.filter(e=>e.content.kind==="update").length')
       level(a,23); level(b,74)
       expect(a.locator('video')).to_have_js_property('volume',.23)
-      assert page.evaluate('events.length')==prior
+      assert page.evaluate('events.filter(e=>e.content.kind==="update").length')==prior
       assert not page.evaluate('JSON.stringify(events).includes("volume")')
       page.evaluate("add('late')")
       late=page.frame_locator('#late')
@@ -123,9 +129,43 @@ def main():
       page.evaluate("clients.get(document.querySelector('#b').contentWindow).off=false")
       page.frame(name='b').evaluate("window.dispatchEvent(new Event('online'))")
       ready(b); expect(b.locator('#count')).to_have_text('3')
+      expect(a.locator('tr.planned b')).to_have_text(['three.webm','two.webm'])
+      expect(b.locator('tr.planned .author')).to_have_text(['a','b'])
+      expect(b.locator('tr.current .author')).to_have_text('a')
+      a.locator('tr.planned .grip').first.drag_to(a.locator('tr.planned .grip').last)
+      for f in (a,b,late):
+          expect(f.locator('tr.planned b')).to_have_text(['two.webm','three.webm'])
+          expect(f.locator('#elapsed')).to_have_text('0:05')
+          playing(f,False)
       page.evaluate("hideHistory=true;add('peer')")
       peer=page.frame_locator('#peer')
       ready(peer); expect(peer.locator('#count')).to_have_text('3')
+      expect(peer.locator('tr.planned b')).to_have_text(['two.webm','three.webm'])
+      b.locator('tr.planned .grip').last.press('ArrowUp')
+      for f in (a,b,late,peer):
+          expect(f.locator('tr.planned b')).to_have_text(['three.webm','two.webm'])
+      # A finger can drag the handle without turning the entire table into a
+      # non-scrollable surface. The actual player remains paused across moves.
+      page.locator('#a').evaluate('f=>f.style.width="390px"')
+      page.evaluate("scrollTo(0,0)")
+      cdp=page.context.new_cdp_session(page)
+      cdp.send('Emulation.setTouchEmulationEnabled',{'enabled':True})
+      def touch_drag(f):
+          first=f.locator('tr.planned .grip').first.bounding_box()
+          last=f.locator('tr.planned .grip').last.bounding_box()
+          x=first['x']+first['width']/2
+          y=first['y']+first['height']/2
+          for i in range(6):
+              point={'x':x,'y':y+(last['y']-first['y'])*i/5}
+              cdp.send('Input.dispatchTouchEvent',{'type':'touchMove' if i else 'touchStart','touchPoints':[point]})
+          cdp.send('Input.dispatchTouchEvent',{'type':'touchEnd','touchPoints':[]})
+      touch_drag(a)
+      expect(b.locator('tr.planned b')).to_have_text(['two.webm','three.webm'])
+      touch_drag(a)
+      expect(b.locator('tr.planned b')).to_have_text(['three.webm','two.webm'])
+      expect(a.locator('#elapsed')).to_have_text('0:05')
+      cdp.detach()
+      page.locator('#a').evaluate('f=>f.style.width="600px"')
       page.evaluate("hideHistory=false;add('denied',true)")
       denied=page.frame_locator('#denied')
       expect(denied.locator('#status')).to_have_text('Нет разрешений')
@@ -134,17 +174,30 @@ def main():
       a.locator('#seek').fill('13.6')
       expect(a.locator('#count')).to_have_text('2')
       expect(b.locator('#count')).to_have_text('2')
-      expect(b.locator('li b').first).to_have_text('two.webm')
+      expect(b.locator('tr.current b')).to_have_text('two.webm')
+      expect(b.locator('tr.watched b')).to_have_text('one.webm')
+      expect(b.locator('tbody b')).to_have_text(['three.webm','two.webm','one.webm'])
       playing(b)
       a.locator('#play').click(); playing(b,False)
       expect(a.locator('video')).to_have_js_property('volume',.23)
       expect(b.locator('video')).to_have_js_property('volume',.74)
+      if os.environ.get('SCREENSHOTS'):
+          for w in (1100,600,390,320):
+              page.locator('#a').evaluate('(f,w)=>f.style.width=w+"px"',w)
+              assert page.frame(name='a').evaluate('document.documentElement.scrollWidth<=innerWidth'),w
+              page.locator('#a').screenshot(path=str(Path(os.environ['SCREENSHOTS'])/('room-'+str(w)+'.png')))
       page.evaluate('failed=true')
       add(a,'fail'); expect(a.locator('#toast')).to_contain_text('не подтвердил')
       expect(a.locator('#count')).to_have_text('2')
       a.locator('#next').click(); expect(b.locator('#count')).to_have_text('1')
+      expect(b.locator('tr.watched b')).to_have_text(['two.webm','one.webm'])
+      page.evaluate("add('again')")
+      again=page.frame_locator('#again')
+      ready(again)
+      expect(again.locator('tbody b')).to_have_text(['three.webm','two.webm','one.webm'])
+      expect(again.locator('tr.watched .author')).to_have_count(2)
       assert not errors,errors
-      print('PASS: standalone desktop/mobile, SDK handshake, room add, shared queue, pause, seek, private volume, late join, network recovery, peers, denial, auto-advance, rollback and skip.')
+      print('PASS: standalone desktop/mobile, SDK handshake, room add, viewer stack, author, mouse/touch drag, keyboard reorder, history, pause, seek, private volume, late join, network recovery, peers, denial, auto-advance, rollback and skip.')
       browser.close()
     server.shutdown()
 if __name__=='__main__': main()

@@ -1,4 +1,4 @@
-import { parseMedia, enqueue, advance, control, position, widgetParams, command } from "./model.js";
+import { parseMedia, enqueue, advance, control, reorder, position, widgetParams, command } from "./model.js";
 import { Session } from "./matrix.js";
 import { Player } from "./player.js";
 
@@ -8,7 +8,6 @@ function icon(id,name,label) {
   const b = el(id);
   b.querySelector("use").setAttribute("href","#i-"+name);
   b.setAttribute("aria-label",label);
-  b.title = label;
 }
 function slider(id) {
   const input = el(id);
@@ -27,11 +26,9 @@ function notify(text) {
   show("toast",true);
   noticeTimer=setTimeout(()=>show("toast",false),4500);
 }
-function status(kind,label,detail) {
+function status(kind,label) {
   el("status").dataset.kind=kind;
   el("status").textContent=label;
-  el("notice").textContent=detail||"";
-  show("notice",Boolean(detail));
 }
 function message(title,text,buttonLabel,action) {
   show("poster",false);
@@ -65,13 +62,10 @@ const player = new Player(el("media"),{
   deviceVolume:()=>show("deviceVolume",true),
 });
 const params = widgetParams(location.href);
-const session = new Session(params,{render,status,notify});
-if (session.embedded) {
-  el("guideTitle").textContent = "Управление общее, звук свой";
-  el("guideText").textContent = "Каждый может добавить видео, поставить на паузу или перемотать. Ссылки видны участникам комнаты.";
-  show("copy",false);
-  el("emptyHint").textContent = "Новые видео появятся здесь у всех";
-}
+const profiles = new Map();
+let viewers = [], drag = null;
+const session = new Session(params,{render,status,notify,viewers:renderViewers});
+show("copy",!session.embedded);
 if (/iP(ad|hone|od)/.test(navigator.userAgent) || (navigator.platform==="MacIntel" && navigator.maxTouchPoints>1)) {
   show("deviceVolume",true);
 }
@@ -102,7 +96,7 @@ function open() {
   const item = parseMedia(active.url);
   player.close();
   if (!allowed.has(item.origin)) {
-    message("Видео с другого сайта",item.source+" увидит твой IP-адрес. Разрешить загрузку с этого сайта до закрытия виджета?","Загрузить видео",()=>{
+    message(item.source,"Сайт увидит твой IP-адрес","Разрешить загрузку",()=>{
       allowed.add(item.origin);
       open();
     });
@@ -121,8 +115,7 @@ function controls() {
   el("next").disabled=!ok || !active;
   el("submit").disabled=!ok;
   el("url").disabled=!ok;
-  el("next").title=session.state.queue.length>1 ? "Следующее видео" : "Завершить просмотр";
-  el("next").setAttribute("aria-label",el("next").title);
+  el("next").setAttribute("aria-label",session.state.queue.length>1 ? "Следующее видео" : "Завершить просмотр");
   updateTime();
 }
 function updateTime() {
@@ -137,43 +130,202 @@ function updateTime() {
   el("duration").textContent=clock(duration);
   el("elapsed").parentElement.classList.toggle("wide",duration>=3600000);
 }
-function updateList(queue) {
-  const key = queue.map(q=>q.id).join(",");
+function symbol(name) {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns,"svg"), use = document.createElementNS(ns,"use");
+  svg.setAttribute("aria-hidden","true");
+  use.setAttribute("href","#i-"+name);
+  svg.append(use);
+  return svg;
+}
+function authorLabel(span) {
+  const by = span.dataset.by;
+  span.textContent = !session.embedded ? "Я" : profiles.get(by) || (by ? by.split(":")[0] : "—");
+  span.title = by || "";
+}
+function renderViewers(list) {
+  viewers=list;
+  for (const p of list) {
+    profiles.set(p.id,p.name);
+    if (profiles.size>512) profiles.delete(profiles.keys().next().value);
+  }
+  el("list").querySelectorAll(".author").forEach(authorLabel);
+  const max = innerWidth<366 ? 3 : innerWidth<511 ? 5 : 7;
+  const visible = list.length>max ? list.slice(0,max-1) : list;
+  const label = p=>p.name===p.id ? p.id : p.name+" · "+p.id;
+  const nodes=visible.map(p=>{
+    const badge=document.createElement("span");
+    badge.className="avatar";
+    badge.setAttribute("role","listitem");
+    badge.textContent=p.initials;
+    badge.title=label(p);
+    badge.setAttribute("aria-label",badge.title);
+    let hash=0;
+    for (const ch of p.id) hash=(hash*31+ch.codePointAt(0))|0;
+    badge.style.backgroundColor="hsl("+(330+Math.abs(hash)%54)+" 48% 39%)";
+    if (p.avatar?.startsWith("data:image/")) {
+      const img=new Image();
+      img.alt="";
+      img.onerror=()=>img.remove();
+      img.src=p.avatar;
+      badge.append(img);
+    }
+    return badge;
+  });
+  if (visible.length<list.length) {
+    const more=document.createElement("span");
+    more.className="avatar more";
+    more.setAttribute("role","listitem");
+    more.textContent="+"+(list.length-visible.length);
+    more.title=list.slice(visible.length).map(label).join("\n");
+    more.setAttribute("aria-label",more.title);
+    nodes.push(more);
+  }
+  el("viewers").replaceChildren(...nodes);
+  show("viewers",list.length>0);
+}
+window.addEventListener("resize",()=>{ if (viewers.length) renderViewers(viewers); });
+
+function trackRow(track,kind,movable) {
+  const media=parseMedia(track.url), row=document.createElement("tr");
+  row.dataset.id=track.id;
+  row.className=kind+(movable ? " movable" : "");
+  const thumb=document.createElement("span"), b=document.createElement("b");
+  thumb.className="thumb";
+  thumb.append(symbol("movie"));
+  b.title=b.textContent=media.title;
+  if (media.kind==="youtube") {
+    const img = new Image();
+    img.alt="";
+    img.referrerPolicy="no-referrer";
+    img.onload=()=>thumb.replaceChildren(img);
+    img.src="https://i.ytimg.com/vi/"+media.id+"/mqdefault.jpg";
+    // Only canonical video IDs go to YouTube, never Matrix identifiers.
+    if (!titles.has(media.id)) {
+      if (titles.size>=60) titles.delete(titles.keys().next().value);
+      titles.set(media.id, fetch("https://www.youtube.com/oembed?format=json&url="+encodeURIComponent(media.url),{credentials:"omit",referrerPolicy:"no-referrer"})
+        .then(r=>r.ok ? r.json():null).then(m=>typeof m?.title==="string" ? m.title.slice(0,150):null).catch(()=>null));
+    }
+    titles.get(media.id).then(name=>{ if(name) b.title=b.textContent=name; });
+  }
+  const author=document.createElement("span");
+  author.className="author";
+  author.dataset.by=track.by||"";
+  authorLabel(author);
+  for (const element of [thumb,b,author]) row.insertCell().append(element);
+  const status=row.insertCell();
+  if (kind==="planned") {
+    const grip=document.createElement("button");
+    grip.type="button";
+    grip.className="grip";
+    grip.disabled=!movable;
+    grip.setAttribute("aria-label","Переместить в очереди");
+    grip.setAttribute("aria-keyshortcuts","ArrowUp ArrowDown Home End");
+    grip.append(symbol("grip"));
+    status.append(grip);
+  } else {
+    const current=kind==="current";
+    if (current) row.setAttribute("aria-current","true");
+    status.setAttribute("aria-label",current ? "Сейчас" : "Просмотрено");
+    status.append(symbol(current?"wave":"check"));
+  }
+  return row;
+}
+const list=el("list"), sheet=el("sheet");
+function updateList({queue,history}) {
+  const key=JSON.stringify([queue,history,session.writable]);
   if (key===queueKey) return;
+  const firstRender=!list.children.length;
+  const focus=document.activeElement.closest("tr")?.dataset.id;
+  cancelDrag();
   queueKey=key;
   el("count").textContent=queue.length;
-  show("queueEmpty",!queue.length);
-  const items = queue.map((q,i)=>{
-    const media = parseMedia(q.url);
-    const li = document.createElement("li"), thumbnail = document.createElement("span");
-    thumbnail.className="track";
-    thumbnail.textContent = String(i+1).padStart(2,"0");
-    const info = document.createElement("div");
-    const b = document.createElement("b"), sub = document.createElement("small");
-    b.textContent = media.title;
-    b.title = media.title;
-    if (media.kind==="youtube") {
-      const img = new Image();
-      img.alt="";
-      img.referrerPolicy="no-referrer";
-      img.onload=()=>thumbnail.replaceChildren(img);
-      img.src="https://i.ytimg.com/vi/"+media.id+"/mqdefault.jpg";
-      // Optional public metadata only. URLs sent here are canonical YouTube IDs,
-      // never Matrix IDs or credentials. Failure does not block the player.
-      if (!titles.has(media.id)) {
-        if (titles.size>=60) titles.delete(titles.keys().next().value);
-        titles.set(media.id, fetch("https://www.youtube.com/oembed?format=json&url="+encodeURIComponent(media.url),{credentials:"omit",referrerPolicy:"no-referrer"})
-          .then(r=>r.ok ? r.json():null).then(m=>typeof m?.title==="string" ? m.title.slice(0,150):null).catch(()=>null));
-      }
-      titles.get(media.id).then(name=>{ if(name) b.title=b.textContent=name; });
-    }
-    sub.textContent = i===0 ? "Сейчас · "+media.source : media.source;
-    info.append(b,sub);
-    li.append(thumbnail,info);
-    return li;
-  });
-  el("list").replaceChildren(...items);
+  el("layout").classList.toggle("empty",!queue.length && !history.length);
+  const rows=queue.slice(1).reverse().map(t=>trackRow(t,"planned",queue.length>2 && session.writable));
+  if (queue.length) rows.push(trackRow(queue[0],"current"));
+  rows.push(...history.map(t=>trackRow(t,"watched")));
+  list.replaceChildren(...rows);
+  if (focus) rows.find(r=>r.dataset.id===focus)?.querySelector(".grip")?.focus({preventScroll:true});
+  if (firstRender) {
+    const current=list.querySelector(".current");
+    if (current) sheet.scrollTop=Math.max(0,current.getBoundingClientRect().bottom-sheet.getBoundingClientRect().bottom);
+  }
 }
+// Next to play is just above the current row. The UI runs in the opposite
+// direction from the FIFO representation that is sent to Matrix.
+function move(rows,from,to) {
+  if (to===from || to<0 || to>=rows.length) return;
+  if (session.apply(s=>reorder(s,rows[from].dataset.id,rows.length-to))) {
+    el("sortStatus").textContent="Позиция в очереди: "+(rows.length-to);
+  }
+}
+function cancelDrag() {
+  if (!drag) return;
+  const d=drag;
+  drag=null;
+  cancelAnimationFrame(d.frame);
+  d.row.classList.remove("dragging");
+  for (const row of d.rows) row.style.transform="";
+  if (list.hasPointerCapture(d.pointer)) list.releasePointerCapture(d.pointer);
+}
+function drawDrag() {
+  const d=drag;
+  if (!d) return;
+  const delta=d.y-d.startY+sheet.scrollTop-d.scrollStart;
+  const offset=Math.max(-d.from*d.height,Math.min(delta,(d.rows.length-1-d.from)*d.height));
+  d.to=d.from+Math.round(offset/d.height);
+  d.rows.forEach((row,i)=>{
+    const y=i===d.from ? offset : i>=d.to && i<d.from ? d.height : i<=d.to && i>d.from ? -d.height : 0;
+    row.style.transform="translateY("+y+"px)";
+  });
+}
+function dragScroll() {
+  if (!drag) return;
+  const {top,bottom}=sheet.getBoundingClientRect();
+  const speed=drag.y<top+25 ? -7 : drag.y>bottom-25 ? 7 : 0;
+  if (speed) {
+    sheet.scrollTop+=speed;
+    drawDrag();
+  }
+  drag.frame=requestAnimationFrame(dragScroll);
+}
+list.addEventListener("pointerdown",e=>{
+  const row=e.target.closest("tr.planned.movable");
+  if (!row || drag || !e.isPrimary || e.button!==0 || (e.pointerType!=="mouse" && !e.target.closest(".grip"))) return;
+  const rows=[...list.querySelectorAll("tr.planned")], from=rows.indexOf(row);
+  e.preventDefault();
+  list.setPointerCapture(e.pointerId);
+  drag={row,rows,from,to:from,pointer:e.pointerId,startY:e.clientY,y:e.clientY,
+    height:row.getBoundingClientRect().height,scrollStart:sheet.scrollTop};
+  row.classList.add("dragging");
+  drag.frame=requestAnimationFrame(dragScroll);
+});
+list.addEventListener("pointermove",e=>{
+  if (drag?.pointer!==e.pointerId) return;
+  drag.y=e.clientY;
+  drawDrag();
+});
+list.addEventListener("pointerup",e=>{
+  if (drag?.pointer!==e.pointerId) return;
+  drag.y=e.clientY;
+  drawDrag();
+  const {rows,from,to}=drag;
+  cancelDrag();
+  move(rows,from,to);
+});
+for (const type of ["pointercancel","lostpointercapture"]) {
+  list.addEventListener(type,e=>{if (drag?.pointer===e.pointerId) cancelDrag();});
+}
+window.addEventListener("blur",cancelDrag);
+list.addEventListener("keydown",e=>{
+  if (!e.target.closest(".grip") || drag) return;
+  const rows=[...list.querySelectorAll("tr.planned")], from=rows.indexOf(e.target.closest("tr"));
+  const to={ArrowUp:from-1,ArrowDown:from+1,Home:0,End:rows.length-1}[e.key];
+  if (!Number.isInteger(to)) return;
+  e.preventDefault();
+  move(rows,from,to);
+  document.activeElement.scrollIntoView({block:"nearest"});
+});
 function render(state) {
   const item = state.queue[0];
   if (item?.id!==active?.id || item?.url!==active?.url) {
@@ -190,7 +342,7 @@ function render(state) {
     }
   }
   player.sync(state.playback);
-  updateList(state.queue);
+  updateList(state);
   controls();
 }
 
@@ -198,13 +350,12 @@ el("add").onsubmit=e=>{
   e.preventDefault();
   const url=el("url").value.trim();
   try {
-    const next=enqueue(session.state,url);
+    const next=enqueue(session.state,url,Date.now(),session.embedded ? params.user : undefined);
     const media=parseMedia(url);
     allowed.add(media.origin);
     if (session.apply(()=>next)) {
       el("url").value="";
       el("url").blur();
-      if (next.queue.length>1) notify("Видео добавлено в очередь");
     }
   } catch(e) { notify(e.message); el("url").focus(); }
 };
@@ -229,7 +380,6 @@ function volume(value) {
   if (value) previousVolume=value;
   slider("volume");
   icon("mute",value?"volume":"mute",value?"Выключить звук":"Включить звук");
-  el("volume").title="Моя громкость: "+value+"%";
   player.setVolume(value/100);
   try { sessionStorage.setItem("wt-volume",String(value)); } catch {}
 }
@@ -249,7 +399,7 @@ el("fullscreen").onclick=async()=>{
   catch { section.classList.add("expanded"); }
 };
 document.addEventListener("keydown",e=>{
-  if (e.key==="Escape") el("screen").classList.remove("expanded");
+  if (e.key==="Escape") { cancelDrag(); el("screen").classList.remove("expanded"); }
   if (e.code==="Space" && e.target===document.body && !e.repeat && !el("play").disabled) {
     e.preventDefault();
     toggle();
@@ -259,12 +409,11 @@ el("copy").onclick=async()=>{
   const line=command(location.href);
   try {
     await navigator.clipboard.writeText(line);
-    notify("Команда для Element скопирована");
+    notify("Скопировано");
   } catch {
     el("install").value=line;
     show("install",true);
     el("install").select();
-    notify("Скопируй выделенную команду");
   }
 };
 render(session.state);

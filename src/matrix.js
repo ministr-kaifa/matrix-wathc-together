@@ -1,3 +1,4 @@
+import { Viewers } from "./viewers.js";
 import { WidgetApi } from "matrix-widget-api";
 import { EVENT_TYPE, decode, empty, merge } from "./model.js";
 
@@ -40,7 +41,7 @@ export class Session {
   historyBusy = false;
   seen = new Set();
   client = crypto.randomUUID();
-  constructor(params, {render,status,notify}) {
+  constructor(params, {render,status,notify,viewers}) {
     this.params = params;
     this.render = render;
     this.status = status;
@@ -53,9 +54,11 @@ export class Session {
     }
     status("waiting","Подключение…");
     this.api = establishApi(params);
+    if (typeof viewers==="function") this.viewers = new Viewers(this,viewers);
     this.api.on("action:send_event", e=>{
       e.preventDefault();
       this.api.transport.reply(e.detail,{});
+      this.viewers?.receive(e.detail.data);
       if (this.ready) this.consume(e.detail.data);
     });
     this.api.on("action:theme_change", e=>{
@@ -72,11 +75,13 @@ export class Session {
     }
     window.addEventListener("offline",()=>{
       this.online = false;
+      this.viewers?.check();
       status("error","Без сети","После подключения очередь обновится автоматически.");
       render(this.state);
     });
     window.addEventListener("online",()=>{
       this.online = true;
+      this.viewers?.check();
       if (this.ready) this.refresh(true);
     });
     document.addEventListener("visibilitychange",()=>{
@@ -92,6 +97,7 @@ export class Session {
       return;
     }
     this.ready = true;
+    this.viewers?.start();
     await this.refresh(true);
   }
   async refresh(askPeer) {
@@ -139,7 +145,7 @@ export class Session {
       if (this.seen.size>512) this.seen.delete(this.seen.values().next().value);
     }
     if (c.kind==="hello") {
-      if (history || c.client===this.client || !this.writable || (!this.committed.queue.length && !this.committed.floor)) return;
+      if (history || c.client===this.client || !this.writable || (!this.committed.queue.length && !this.committed.history?.length && !this.committed.floor)) return;
       if (this.responseTimer || Date.now()-(this.lastResponse||0)<1500) return;
       this.responseTimer = setTimeout(()=>{
         this.responseTimer = null;
