@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#111416">
+  <meta name="referrer" content="strict-origin-when-cross-origin">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' https://www.youtube.com https://s.ytimg.com; style-src 'self' 'unsafe-inline'; frame-src https://www.youtube-nocookie.com https://www.youtube.com; media-src https:; img-src 'self' data: https://i.ytimg.com; connect-src https://www.youtube.com; base-uri 'none'; form-action 'none'; object-src 'none'">
+  <title>Watch Together · Matrix</title>
+  <link rel="icon" type="image/svg+xml" href="./icon.svg">
+  <link rel="stylesheet" href="./styles.css">
+  <script defer src="./app.js"></script>
+</head>
+<body>
+  <svg class="defs" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="12" height="12" rx="3"/><path d="M15 5V4a2 2 0 0 0-2-2H5a3 3 0 0 0-3 3v8a2 2 0 0 0 2 2h1"/></symbol>
+    <symbol id="i-queue" viewBox="0 0 24 24"><path d="M3 5h17M3 12h10M3 19h8"/><path d="M16 12l6 4-6 4z"/></symbol>
+    <symbol id="i-link" viewBox="0 0 24 24"><path d="M10 14l4-4M7.5 10l-2 2a4.6 4.6 0 0 0 6.5 6.5l2-2M16.5 14l2-2A4.6 4.6 0 0 0 12 5.5l-2 2"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="i-play" viewBox="0 0 24 24"><path stroke="none" fill="currentColor" d="M6 4.5a1 1 0 0 1 1.53-.84l13 7.5a1 1 0 0 1 0 1.68l-13 7.5A1 1 0 0 1 6 19.5z"/></symbol>
+    <symbol id="i-pause" viewBox="0 0 24 24"><path stroke-width="4" d="M8 5v14M16 5v14"/></symbol>
+    <symbol id="i-next" viewBox="0 0 24 24"><path stroke="none" fill="currentColor" d="M4 5a1 1 0 0 1 1.52-.86l11 7a1 1 0 0 1 0 1.72l-11 7A1 1 0 0 1 4 19z"/><path stroke-width="2.8" d="M19.5 5v14"/></symbol>
+    <symbol id="i-volume" viewBox="0 0 24 24"><path d="M3 9h4l5-4v14l-5-4H3zM15.5 8.5a5 5 0 0 1 0 7M18.5 5a10 10 0 0 1 0 14"/></symbol>
+    <symbol id="i-mute" viewBox="0 0 24 24"><path d="M3 9h4l5-4v14l-5-4H3zM16 9l6 6M16 15l6-6"/></symbol>
+    <symbol id="i-full" viewBox="0 0 24 24"><path d="M3 9V4h5m8 0h5v5M3 15v5h5m8 0h5v-5"/></symbol>
+    <symbol id="i-movie" viewBox="0 0 24 24"><path d="M3 7l17-4 1 4-17 4zM4 11h17v8a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2zM8 6l3 3m3-4 3 3"/></symbol>
+    <symbol id="i-room" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.2"/><path d="M3 20v-1a6 6 0 0 1 12 0v1M16 5a3 3 0 0 1 0 6m2 3a5 5 0 0 1 3 5v1"/></symbol>
+  </svg>
+  <main>
+    <header>
+      <div class="brand"><img src="./icon.svg" width="36" height="36" alt="">Watch Together</div>
+      <span id="status" role="status">Подключение…</span>
+    </header>
+    <div id="notice" role="status" hidden></div>
+    <div class="layout">
+      <section id="screen" aria-label="Видеоплеер">
+        <div id="stage">
+          <div id="poster">
+            <h1>Что посмотрим?</h1>
+            <p>Добавь первое видео в очередь</p>
+          </div>
+          <div id="media" hidden></div>
+          <div id="message" hidden>
+            <svg><use href="#i-movie"/></svg>
+            <strong id="messageTitle"></strong>
+            <span id="messageText"></span>
+            <button type="button" class="primary" id="allow" hidden>Загрузить видео</button>
+          </div>
+        </div>
+        <div class="controls">
+          <input type="range" id="seek" min="0" max="1" step="0.1" value="0" aria-label="Перемотка для всех" disabled>
+          <div class="bar">
+            <button id="play" class="icon" type="button" aria-label="Воспроизвести" title="Воспроизвести" disabled><svg><use href="#i-play"/></svg></button>
+            <button id="next" class="icon" type="button" aria-label="Следующее видео" title="Следующее видео" disabled><svg><use href="#i-next"/></svg></button>
+            <div class="timer"><span id="elapsed">0:00</span><span class="slash">/</span><span id="duration">0:00</span></div>
+            <div class="stretch"></div>
+            <div class="sound" title="Громкость только у тебя">
+              <button id="mute" class="icon" type="button" aria-label="Выключить звук"><svg><use href="#i-volume"/></svg></button>
+              <input type="range" id="volume" min="0" max="100" step="1" value="70" aria-label="Моя громкость" title="Громкость только у тебя">
+            </div>
+            <button id="fullscreen" class="icon" type="button" title="На весь экран" aria-label="На весь экран"><svg><use href="#i-full"/></svg></button>
+          </div>
+          <button type="button" id="resume" class="primary" hidden>Включить у меня</button>
+          <p id="deviceVolume" hidden>На этом устройстве регулируй звук кнопками громкости.</p>
+        </div>
+      </section>
+      <aside aria-label="Очередь">
+        <div class="heading"><svg><use href="#i-queue"/></svg><h2>Очередь</h2><span id="count">0</span></div>
+        <form id="add">
+          <label for="url"><svg><use href="#i-link"/></svg><input id="url" autocomplete="off" type="text" inputmode="url" maxlength="2000" placeholder="Ссылка на видео" aria-label="Ссылка на видео" required></label>
+          <button type="submit" class="primary" id="submit" aria-label="Добавить в очередь" title="Добавить в очередь"><svg><use href="#i-plus"/></svg></button>
+        </form>
+        <p class="hint">YouTube или прямая ссылка на MP4, WebM</p>
+        <div id="queueEmpty"><span class="cover"><svg><use href="#i-movie"/></svg></span><strong>Очередь пуста</strong><p id="emptyHint">Здесь появятся добавленные видео</p></div>
+        <ol id="list" aria-live="polite"></ol>
+      </aside>
+      <section id="guide">
+        <svg><use href="#i-room"/></svg>
+        <div><h2 id="guideTitle">Смотреть вместе в Matrix</h2><p id="guideText">Скопируй команду и отправь её в нужную комнату Element.</p></div>
+        <button type="button" id="copy"><svg><use href="#i-copy"/></svg>Скопировать команду</button>
+        <textarea id="install" rows="3" readonly aria-label="Команда для Element" hidden></textarea>
+      </section>
+    </div>
+  </main>
+  <div id="toast" role="alert" hidden></div>
+  <noscript>Для запуска виджета включи JavaScript.</noscript>
+</body>
+</html>
