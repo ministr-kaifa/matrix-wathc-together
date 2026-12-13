@@ -1,5 +1,6 @@
 import { parseMedia, enqueue, advance, control, reorder, position, widgetParams, command } from "./model.js";
 import { Session } from "./matrix.js";
+import { initials } from "./viewers.js";
 import { Player } from "./player.js";
 
 const el = id=>document.getElementById(id);
@@ -138,38 +139,48 @@ function symbol(name) {
   svg.append(use);
   return svg;
 }
-function authorLabel(span) {
-  const by = span.dataset.by;
-  span.textContent = !session.embedded ? "Я" : profiles.get(by) || (by ? by.split(":")[0] : "—");
-  span.title = by || "";
-}
-function renderViewers(list) {
-  viewers=list;
-  for (const p of list) {
-    profiles.set(p.id,p.name);
-    if (profiles.size>512) profiles.delete(profiles.keys().next().value);
+function avatar(p) {
+  const badge=document.createElement("span");
+  badge.className="avatar";
+  badge.textContent=p.initials;
+  let hash=0;
+  for (const ch of p.id) hash=(hash*31+ch.codePointAt(0))|0;
+  badge.style.backgroundColor="hsl("+(330+Math.abs(hash)%54)+" 48% 39%)";
+  if (p.avatar?.startsWith("data:image/png;base64,")) {
+    const img=new Image();
+    img.alt="";
+    img.onerror=()=>img.remove();
+    img.src=p.avatar;
+    badge.append(img);
   }
-  el("list").querySelectorAll(".author").forEach(authorLabel);
+  return badge;
+}
+function authorLabel(line) {
+  const by=line.dataset.by, p=profiles.get(by);
+  const name=!session.embedded ? "Я" : p?.name || (by ? by.slice(1).split(":")[0] : "—");
+  const span=document.createElement("span");
+  span.className="author";
+  span.textContent=name;
+  line.title=by ? name+" · "+by : name;
+  const badge=avatar(p || {id:by,initials:by || !session.embedded ? initials(name) : "?"});
+  badge.setAttribute("aria-hidden","true");
+  line.replaceChildren(badge,span);
+}
+function renderViewers(list,authors) {
+  viewers=list;
+  if (authors) {
+    profiles.clear();
+    for (const p of authors) profiles.set(p.id,p);
+    el("list").querySelectorAll(".byline").forEach(authorLabel);
+  }
   const max = innerWidth<366 ? 3 : innerWidth<511 ? 5 : 7;
   const visible = list.length>max ? list.slice(0,max-1) : list;
   const label = p=>p.name===p.id ? p.id : p.name+" · "+p.id;
   const nodes=visible.map(p=>{
-    const badge=document.createElement("span");
-    badge.className="avatar";
+    const badge=avatar(p);
     badge.setAttribute("role","listitem");
-    badge.textContent=p.initials;
     badge.title=label(p);
     badge.setAttribute("aria-label",badge.title);
-    let hash=0;
-    for (const ch of p.id) hash=(hash*31+ch.codePointAt(0))|0;
-    badge.style.backgroundColor="hsl("+(330+Math.abs(hash)%54)+" 48% 39%)";
-    if (p.avatar?.startsWith("data:image/")) {
-      const img=new Image();
-      img.alt="";
-      img.onerror=()=>img.remove();
-      img.src=p.avatar;
-      badge.append(img);
-    }
     return badge;
   });
   if (visible.length<list.length) {
@@ -209,7 +220,7 @@ function trackRow(track,kind,movable) {
     titles.get(media.id).then(name=>{ if(name) b.title=b.textContent=name; });
   }
   const author=document.createElement("span");
-  author.className="author";
+  author.className="byline";
   author.dataset.by=track.by||"";
   authorLabel(author);
   for (const element of [thumb,b,author]) row.insertCell().append(element);
@@ -239,6 +250,7 @@ function updateList({queue,history}) {
   const focus=document.activeElement.closest("tr")?.dataset.id;
   cancelDrag();
   queueKey=key;
+  session.viewers?.watchAuthors([...queue,...history].map(t=>t.by));
   el("count").textContent=queue.length;
   el("layout").classList.toggle("empty",!queue.length && !history.length);
   const rows=queue.slice(1).reverse().map(t=>trackRow(t,"planned",queue.length>2 && session.writable));

@@ -18,7 +18,7 @@ function cleanName(value) {
   if (typeof value!=="string") return "";
   return [...value.slice(0,320).replace(/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g, "").trim()].slice(0,72).join("");
 }
-function initials(name) {
+export function initials(name) {
   const words = name.split(/[.\s_-]+/).filter(Boolean);
   return (words.slice(0,2).map(s=>[...s][0]).join("") || [...name][0] || "?").toLocaleUpperCase();
 }
@@ -28,17 +28,25 @@ function profile(data) {
   return {...(name && {displayname:name}), ...(mxc && {avatar_url:mxc})};
 }
 
+function validPulse(e,params) {
+  const c=e?.content;
+  return e?.type===PRESENCE_TYPE && sameRoom(e,params) && e.state_key===undefined && validUser(e.sender)
+    && c?.v===1 && c.widget===params.widget && validClient(c.client)
+    && ["join","here","gone"].includes(c.kind) && Number.isSafeInteger(c.seq) && c.seq>0;
+}
+function person(p,params) {
+  const name=p.displayname || cleanName(p.id.slice(1).split(":")[0]) || p.id;
+  return {id:p.id,name,initials:initials(name),self:p.id===params.user,mxc:p.avatar_url || null};
+}
+
 // Keep leave tombstones for a lease to ignore delayed delivery. Two tabs by
 // one account have separate leases but occupy only one position in the UI.
 export class Roster {
   sessions = new Map();
   constructor(params) { this.params=params; }
   observe(e, now=Date.now()) {
-    if (!e || e.type!==PRESENCE_TYPE || !sameRoom(e,this.params) ||
-        e.state_key!==undefined || !validUser(e.sender)) return false;
+    if (!validPulse(e,this.params)) return false;
     const c=e.content;
-    if (c?.v!==1 || c.widget!==this.params.widget || !validClient(c.client) ||
-        !["join","here","gone"].includes(c.kind) || !Number.isSafeInteger(c.seq) || c.seq<=0) return false;
     const age = Number.isFinite(e.unsigned?.age) ? e.unsigned.age
       : Number.isSafeInteger(e.origin_server_ts) ? now-e.origin_server_ts : 0;
     if (age>=TTL) return false;
@@ -68,10 +76,7 @@ export class Roster {
       const previous=users.get(p.id);
       if (!previous || p.expires>previous.expires) users.set(p.id,p);
     }
-    return [...users.values()].map(p=>{
-      const name=p.displayname || cleanName(p.id.slice(1).split(":")[0]) || p.id;
-      return {id:p.id, name, initials:initials(name), self:p.id===this.params.user, mxc:p.avatar_url || null};
-    }).sort((a,b)=>Number(b.self)-Number(a.self) || a.id.localeCompare(b.id));
+    return [...users.values()].map(p=>person(p,this.params)).sort((a,b)=>Number(b.self)-Number(a.self) || a.id.localeCompare(b.id));
   }
 }
 
@@ -104,6 +109,7 @@ export class Viewers {
   hostVisible = true;
   seq = 0;
   images = new Map();
+  authors = new Map();
   downloads = 0;
   lastSent = 0;
   constructor(session,render) {
@@ -209,17 +215,43 @@ export class Viewers {
           this.roster.observe({type:PRESENCE_TYPE,sender:this.params.user,room_id:ack.room_id,content:body})) this.paint();
     } catch { /* Optional presence must not disable transport controls. */ }
   }
+  watchAuthors(ids) {
+    if (!this.started) return;
+    // Keep only identities still referenced by queue/history (30 + 12 rows).
+    this.authors=new Map(ids.filter(validUser).map(id=>[id,this.authors.get(id)]));
+    this.paint();
+    if (this.checkedAuthors || ![...this.authors.values()].some(p=>!p)) return;
+    this.checkedAuthors=true;
+    // One bounded, optional read using the existing presence permission. Only
+    // the sender's own profile is trusted; a past pulse never adds a viewer.
+    this.api.readRoomEvents(PRESENCE_TYPE,50).then(events=>{
+      if (!Array.isArray(events)) return;
+      const recent=new Map();
+      for (const e of events.slice(0,50)) {
+        if (!validPulse(e,this.params) || e.content.kind==="gone" || !this.authors.has(e.sender)
+            || this.authors.get(e.sender) || !Number.isSafeInteger(e.origin_server_ts)) continue;
+        if (!recent.has(e.sender) || recent.get(e.sender).origin_server_ts<e.origin_server_ts) recent.set(e.sender,e);
+      }
+      for (const [id,e] of recent) this.authors.set(id,person({id,...profile(e.content.profile)},this.params));
+      this.paint();
+    }).catch(()=>{});
+  }
   paint() {
     const data=this.roster.list();
-    const needed=new Set(data.map(p=>p.mxc).filter(Boolean));
+    for (const p of data) if (this.authors.has(p.id)) this.authors.set(p.id,p);
+    const authors=[...this.authors.values()].filter(Boolean);
+    const needed=new Set([...data,...authors].map(p=>p.mxc).filter(Boolean));
     for (const uri of this.images.keys()) if (!needed.has(uri)) this.images.delete(uri);
-    const list=data.map(({mxc,...row})=>({...row,avatar:this.images.get(mxc)||null}));
-    if (this.last?.length!==list.length || list.some((v,i)=>{
-      const old=this.last[i];
+    const display=({mxc,...row})=>({...row,avatar:this.images.get(mxc)||null});
+    const list=data.map(display), bylines=authors.map(display);
+    const changed=(a,b)=>a?.length!==b.length || b.some((v,i)=>{
+      const old=a[i];
       return v.id!==old.id || v.name!==old.name || v.avatar!==old.avatar || v.self!==old.self;
-    })) {
+    });
+    if (changed(this.last,list) || changed(this.lastAuthors,bylines)) {
       this.last=list;
-      this.render(list);
+      this.lastAuthors=bylines;
+      this.render(list,bylines);
     }
     if (!this.canDownload) return;
     for (const uri of needed) {
