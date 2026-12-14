@@ -1,33 +1,59 @@
 import { position } from "./model.js";
 
+const youtubeOrigin = "https://www.youtube-nocookie.com";
+
 function youtubeFrame(node,id,handlers) {
   const iframe=document.createElement("iframe");
   iframe.title="YouTube";
-  iframe.setAttribute("sandbox","allow-scripts allow-presentation");
+  // A direct cross-origin frame keeps YouTube away from Matrix storage while
+  // letting the player initialize its own origin (including Cache Storage).
+  iframe.setAttribute("sandbox","allow-scripts allow-same-origin allow-presentation");
   iframe.allow="autoplay; fullscreen; picture-in-picture; encrypted-media";
   iframe.allowFullscreen=true;
   iframe.referrerPolicy="strict-origin-when-cross-origin";
-  iframe.src="./youtube.html#v="+encodeURIComponent(id);
-  let sample={time:0,duration:0,state:-1};
-  const command=(cmd,value)=>iframe.contentWindow?.postMessage({wtPlayer:1,cmd,value},"*");
+  const channel="wt-"+crypto.randomUUID();
+  iframe.id=channel;
+  const url=new URL("/embed/"+id,youtubeOrigin);
+  url.search=new URLSearchParams({enablejsapi:"1",origin:location.origin,playsinline:"1",controls:"1",rel:"0",autoplay:"0"});
+  iframe.src=url.href;
+  let sample={time:0,duration:0,state:-1}, ready=false, handshake;
+  const post=message=>iframe.contentWindow?.postMessage(JSON.stringify({...message,id:channel,channel:"widget"}),youtubeOrigin);
+  const command=(func,...args)=>post({event:"command",func,args});
+  const listen=()=>post({event:"listening"});
+  const change=state=>{
+    if(![-1,0,1,2,3,5].includes(state)||state===sample.state) return;
+    sample.state=state;
+    if(ready) handlers.state(state);
+  };
   const receive=e=>{
-    if(e.source!==iframe.contentWindow || e.origin!=="null" || e.data?.wtPlayer!==1) return;
-    const {type,data}=e.data;
-    if(type==="ready") handlers.ready();
-    else if(type==="error" && Number.isInteger(data)) handlers.error(data);
-    else if(type==="blocked") handlers.blocked();
-    else if(type==="state" && Number.isInteger(data)) handlers.state(data);
-    else if(type==="sample" && data && Number.isFinite(data.time) && Number.isFinite(data.duration) && Number.isInteger(data.state))
-      sample={time:Math.max(0,data.time),duration:Math.max(0,data.duration),state:data.state};
+    if(e.source!==iframe.contentWindow||e.origin!==youtubeOrigin||typeof e.data!=="string") return;
+    let data;
+    try{data=JSON.parse(e.data);}catch{return;}
+    if(data?.id!==channel||data.channel!=="widget") return;
+    const {event,info}=data;
+    if(event==="initialDelivery"||event==="infoDelivery") {
+      if(Number.isFinite(info?.currentTime)) sample.time=Math.max(0,info.currentTime);
+      if(Number.isFinite(info?.duration)) sample.duration=Math.max(0,info.duration);
+      if(Number.isInteger(info?.playerState)) change(info.playerState);
+    } else if(event==="onReady"&&!ready) {
+      ready=true;
+      clearInterval(handshake);
+      for(const type of ["onStateChange","onError","onAutoplayBlocked"]) command("addEventListener",type);
+      handlers.ready();
+    } else if(event==="onError"&&Number.isInteger(info)) handlers.error(info);
+    else if(event==="onAutoplayBlocked"&&ready) handlers.blocked();
+    else if(event==="onStateChange"&&ready) change(info);
   };
   window.addEventListener("message",receive);
+  iframe.addEventListener("load",()=>{if(!ready)listen();});
   node.append(iframe);
+  handshake=setInterval(listen,250);
   return {
-    destroy(){window.removeEventListener("message",receive);iframe.remove();},
+    destroy(){clearInterval(handshake);window.removeEventListener("message",receive);iframe.remove();},
     getCurrentTime:()=>sample.time,getDuration:()=>sample.duration,getPlayerState:()=>sample.state,
-    playVideo:()=>command("play"),pauseVideo:()=>command("pause"),
-    seekTo:value=>command("seek",value),setVolume:value=>command("volume",value),
-    mute:()=>command("mute"),unMute:()=>command("unmute"),
+    playVideo:()=>command("playVideo"),pauseVideo:()=>command("pauseVideo"),
+    seekTo:value=>command("seekTo",value,true),setVolume:value=>command("setVolume",value),
+    mute:()=>command("mute"),unMute:()=>command("unMute"),
   };
 }
 
@@ -88,6 +114,7 @@ export class Player {
       this.node.append(v);
       v.src = item.url;
     } else {
+      if(!/^[a-zA-Z0-9_-]{11}$/.test(item.id||"")) { fail("Некорректная ссылка YouTube."); return; }
       this.yt=youtubeFrame(this.node,item.id,{
         ready,
         error:code=>fail(code===101 || code===150 ? "Автор запретил встраивание этого ролика." : code===153 ? "YouTube требует открыть плеер в браузере." : "YouTube не может воспроизвести видео (код "+code+")."),

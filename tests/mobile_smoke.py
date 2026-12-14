@@ -30,17 +30,25 @@ else:
     password = "smoke-test-only"
 
 youtube_stub = """
-window.YT = {Player: function(frame, spec) {
-  try { parent.document.body; window.bridgeIsolated = false; }
-  catch { window.bridgeIsolated = true; }
-  let state=-1, position=0;
-  Object.assign(this,{getCurrentTime:()=>position,getDuration:()=>120,getPlayerState:()=>state,
-    setVolume(){},mute(){},unMute(){},seekTo(t){position=t;},
-    playVideo(){state=1;spec.events.onStateChange({data:1});},
-    pauseVideo(){state=2;spec.events.onStateChange({data:2});}});
-  setTimeout(()=>spec.events.onReady(),0);
-}};
-window.onYouTubeIframeAPIReady();
+<title>Player</title><script>
+try { parent.document.body; window.bridgeIsolated = false; }
+catch { window.bridgeIsolated = true; }
+let state=-1, position=0, client, clientOrigin;
+const send=(event, info)=>parent.postMessage(JSON.stringify({event,info,
+    id:client.id,channel:client.channel}),clientOrigin);
+const sample=()=>send('infoDelivery',{currentTime:position,duration:120,playerState:state});
+window.addEventListener('message',({data, origin, source})=>{
+    if(source!==parent) return;
+    let msg; try { msg=JSON.parse(data); } catch { return; }
+    if(msg.event==='listening'&&!client) {
+        client=msg;clientOrigin=origin;sample();send('onReady',null);
+    } else if(client&&msg.id===client.id&&msg.event==='command') {
+        if(msg.func==='playVideo') {state=1;send('onStateChange',state);sample();}
+        if(msg.func==='pauseVideo') {state=2;send('onStateChange',state);sample();}
+        if(msg.func==='seekTo') {position=msg.args[0];sample();}
+    }
+});
+</script>
 """
 
 # No actual credentials and no Matrix traffic in the standalone adapter test.
@@ -141,10 +149,8 @@ async def start(browser, client, user, room_kind="encrypted", desktop=False, wid
                 if not asset.is_relative_to(root) or not asset.is_file():
                     return await route.fulfill(status=404,body="")
                 return await route.fulfill(path=asset,content_type=mimetypes.guess_type(name)[0] or "application/octet-stream")
-            if target=="https://www.youtube.com/iframe_api":
-                return await route.fulfill(body=youtube_stub,content_type="text/javascript")
             if target.startswith("https://www.youtube-nocookie.com/"):
-                return await route.fulfill(content_type="text/html",body="<title>Player</title>")
+                return await route.fulfill(content_type="text/html",body=youtube_stub)
             if target.startswith("https://www.youtube.com/oembed"):
                 return await route.fulfill(json={"title":"Test video"},headers={"Access-Control-Allow-Origin":"*"})
             if target.startswith("https://i.ytimg.com/") or target.endswith("/favicon.ico"):
@@ -200,27 +206,13 @@ async def run(browser,client):
     cb,pb,b = await start(browser,client,users[1])
     await b.locator("#viewers .avatar").first.wait_for()
     await b.locator("#list tr.current").wait_for()
-    # A direct visit and an ordinary (non-opaque) iframe must not load the YouTube SDK.
-    direct=await cb.new_page()
-    await direct.goto(app+"youtube.html#v=M7lc1UVf-VE")
-    assert await direct.evaluate("!window.YT && !document.querySelector('script[src*=iframe_api]')")
-    await direct.close()
-    assert await pb.evaluate("""async () => {
-        const f=document.createElement('iframe');
-        f.src='./youtube.html#v=M7lc1UVf-VE';
-        const loaded=new Promise(resolve=>{f.onload=resolve;});
-        document.body.append(f);
-        await loaded;
-        const clean=f.contentWindow.origin===window.origin && !f.contentWindow.YT
-            && f.contentDocument.querySelector('script[src="./youtube.js"]')
-            && !f.contentDocument.querySelector('script[src*=iframe_api]');
-        f.remove();
-        return clean;
-    }""")
+    # The only YouTube code lives in a direct cross-origin iframe.
     for page,frame in ((pa,a),(pb,b)):
         await frame.locator("#play:enabled").wait_for()
-        bridge=next(f for f in page.frames if "youtube.html" in f.url)
-        assert await bridge.evaluate("window.bridgeIsolated")
+        player = next(f for f in page.frames if f.url.startswith("https://www.youtube-nocookie.com/embed/"))
+        assert await player.evaluate("window.bridgeIsolated && window.origin === 'https://www.youtube-nocookie.com'")
+        assert await frame.locator("script[src*=iframe_api]").count() == 0
+        assert await frame.locator("#media iframe").count() == 1
     await b.locator("#play").click()
     await a.locator('#play[aria-label="Пауза"]').wait_for()
     await a.locator("#play").click()
