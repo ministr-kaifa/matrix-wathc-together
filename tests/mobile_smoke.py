@@ -11,10 +11,13 @@ from playwright.sync_api import sync_playwright
 root = pathlib.Path(__file__).resolve().parents[1]
 server = ThreadingHTTPServer(("127.0.0.1", 0), partial(SimpleHTTPRequestHandler, directory=root / "dist"))
 threading.Thread(target=server.serve_forever, daemon=True).start()
-app = f"http://127.0.0.1:{server.server_port}/"
+app = os.environ.get("WATCH_TEST_URL", f"http://127.0.0.1:{server.server_port}/")
 origin = "https://zverevo.bazagon.link"
 room = "!phone:test.example"
 updates = []
+encrypted = {"type":"m.room.encryption", "state_key":"", "content":{"algorithm":"m.megolm.v1.aes-sha2"}}
+allowed = {"io.github.ministr_kaifa.watch_together.v1", "io.github.ministr_kaifa.watch_together.presence.v1"}
+revoked = set()
 users = {"Bearer mock_alice": "@alice:test.example", "Bearer mock_bob": "@bob:test.example"}
 cors = {
     "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Methods": "GET,PUT,OPTIONS",
@@ -38,23 +41,26 @@ def mock_matrix(route, request):
     if request.method == "OPTIONS":
         route.fulfill(status=204, headers=cors)
         return
+    assert "mock_" not in request.url
     account = users[request.headers["authorization"]]
+    if account in revoked:
+        route.fulfill(status=401, json={"errcode":"M_UNKNOWN_TOKEN"}, headers=cors)
+        return
     path = request.url.split("?")[0]
     if path.endswith("/whoami"):
         payload = {"user_id": account}
     elif "/state/m.room.member/" in path:
         payload = {"membership": "join", "displayname": account[1:].split(":")[0].title()}
-    elif path.endswith("/state/m.room.encryption"):
-        route.fulfill(status=404, json={"errcode":"M_NOT_FOUND"}, headers=cors)
-        return
     elif path.endswith("/messages"):
         payload = {"chunk": list(reversed(updates))}
     elif path.endswith("/sync"):
         from urllib.parse import urlparse, parse_qs
         since = int(parse_qs(urlparse(request.url).query).get("since", ["0"])[0])
         payload = {"next_batch": str(len(updates)), "rooms": {"join": {
-            room: {"timeline": {"events": updates[since:]}}}}}
+            room: {"state": {"events":[encrypted]}, "timeline": {"events": updates[since:]}}}}}
     elif "/send/" in path:
+        assert path.split("/send/",1)[1].split("/")[0] in allowed
+        assert request.method == "PUT" and "mock_" not in request.post_data
         event_id = f"$mock{len(updates)}"
         updates.append({"type": path.split("/send/",1)[1].split("/")[0], "event_id": event_id,
                         "sender": account, "content": request.post_data_json, "origin_server_ts": int(time.time()*1000)})
@@ -77,16 +83,45 @@ with sync_playwright() as p:
         context.route("https://www.youtube.com/oembed**",lambda r:r.fulfill(json={"title":"Test video"},headers={"Access-Control-Allow-Origin":"*"}))
         context.route("https://i.ytimg.com/**",lambda r:r.abort())
         page=context.new_page()
+        page.set_default_timeout(12000)
         page.goto(app+"#/?roomId=%21phone%3Atest.example")
+        assert page.locator("#copy,#install,#poster").count()==0
+        assert page.locator("#stage").evaluate("""e => {
+            const s=getComputedStyle(e);
+            return s.backgroundImage==='none' && s.backgroundColor!==getComputedStyle(document.body).backgroundColor;
+        }""")
         page.locator("#authToken").fill("mock_"+user)
         page.locator("#authSubmit").click()
         page.locator("#submit:enabled").wait_for()
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
         assert page.locator("#authPanel").is_hidden()
         assert "mock_" not in page.url
-        assert page.evaluate("!Object.values(localStorage).some(v=>v.includes('mock_')) && !Object.values(sessionStorage).some(v=>v.includes('mock_'))")
+        assert page.evaluate("""token=>Object.entries(localStorage).some(([k,v])=>k.startsWith('watch-together:') && JSON.parse(v).token===token)
+            && !Object.values(sessionStorage).some(v=>v.includes(token))""", "mock_"+user)
+        assert page.locator("#authToken").input_value()==""
+        page.reload()
+        page.locator("#submit:enabled").wait_for()
+        assert page.locator("#authPanel").is_hidden()
+        assert page.locator("#authToggle").inner_text()=="Выйти"
         pages.append(page)
     a,b=pages
+    # A direct visit and an ordinary (non-opaque) iframe must not load the SDK.
+    direct=contexts[0].new_page()
+    direct.goto(app+"youtube.html#v=M7lc1UVf-VE")
+    assert direct.evaluate("!window.YT && !document.querySelector('script[src*=iframe_api]')")
+    direct.close()
+    assert a.evaluate("""async () => {
+        const f=document.createElement('iframe');
+        f.src='./youtube.html#v=M7lc1UVf-VE';
+        const loaded=new Promise(resolve=>{f.onload=resolve;});
+        document.body.append(f);
+        await loaded;
+        const clean=f.contentWindow.origin===window.origin && !f.contentWindow.YT
+            && f.contentDocument.querySelector('script[src="./youtube.js"]')
+            && !f.contentDocument.querySelector('script[src*=iframe_api]');
+        f.remove();
+        return clean;
+    }""")
     a.locator("#url").fill("https://youtu.be/M7lc1UVf-VE")
     a.locator("#submit").click()
     b.locator("#list tr.current").wait_for()
@@ -102,6 +137,21 @@ with sync_playwright() as p:
     assert b.locator("#volume").input_value()=="70"
     a.locator("#authToggle").click()
     a.locator("#authToken").wait_for()
+    assert a.evaluate("!Object.values(localStorage).some(v=>v.includes('mock_'))")
+    a.reload()
+    a.locator("#authToken").wait_for()
+    assert a.locator("#submit").is_disabled()
+    revoked.add("@bob:test.example")
+    b.locator("#authToken").wait_for()
+    assert b.evaluate("!Object.values(localStorage).some(v=>v.includes('mock_'))")
+    assert {e["type"] for e in updates}==allowed
+    # A rejected session on startup must not leave the stale token on disk.
+    b.evaluate("""() => localStorage.setItem(
+        'watch-together:matrix:v1:'+JSON.stringify(['https://zverevo.bazagon.link','!phone:test.example','','watch-together']),
+        JSON.stringify({user:'@bob:test.example',room:'!phone:test.example',token:'mock_bob'}))""")
+    b.reload()
+    b.locator("#authError:not(:empty)").wait_for()
+    assert b.evaluate("!Object.values(localStorage).some(v=>v.includes('mock_'))")
     browser.close()
 server.shutdown()
-print("Mobile token sign-in, queue sharing, isolation, pause and volume: OK")
+print("Mobile token restore, logout, HTTP 401, encrypted-room queue, isolated YouTube, pause and volume: OK")

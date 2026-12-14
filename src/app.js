@@ -32,7 +32,6 @@ function status(kind,label) {
   el("status").textContent=label;
 }
 function message(title,text,buttonLabel,action) {
-  show("poster",false);
   show("media",false);
   show("message",true);
   el("messageTitle").textContent=title;
@@ -96,7 +95,6 @@ function updateAuth(connected,error) {
   signedIn=connected;
   el("authToggle").textContent=connected?"Выйти":"Войти";
   show("authToggle",true);
-  show("copy",connected || Boolean(params.room));
   el("authError").textContent=error||"";
   authOpen(!connected && (Boolean(error)||Boolean(params.room)));
 }
@@ -150,7 +148,6 @@ function open() {
     });
     return;
   }
-  show("poster",false);
   show("message",false);
   show("media",true);
   player.load(item);
@@ -397,7 +394,6 @@ function render(state) {
     else {
       show("media",false);
       show("message",false);
-      show("poster",true);
     }
   }
   player.sync(state.playback);
@@ -464,17 +460,6 @@ document.addEventListener("keydown",e=>{
     toggle();
   }
 });
-el("copy").onclick=async()=>{
-  const line=publicLink();
-  try {
-    await navigator.clipboard.writeText(line);
-    notify("Скопировано");
-  } catch {
-    el("install").value=line;
-    show("install",true);
-    el("install").select();
-  }
-};
 function resumeAfterBackground() {
   if (document.hidden) return;
   player.sample=null;
@@ -483,4 +468,11 @@ function resumeAfterBackground() {
 document.addEventListener("visibilitychange",resumeAfterBackground);
 window.addEventListener("pageshow",resumeAfterBackground);
 render(session.state);
+if (!inFrame) {
+  const restoring=session.restore();
+  if (restoring) {
+    authOpen(false);
+    restoring.catch(err=>updateAuth(false,err.message));
+  }
+}
 setInterval(()=>{player.tick();updateTime();},350);

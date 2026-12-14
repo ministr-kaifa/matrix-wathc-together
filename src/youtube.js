@@ -39,7 +39,11 @@ window.addEventListener("message",e=>{
   else if(cmd==="unmute") player.unMute();
 });
 window.addEventListener("pagehide",()=>clearInterval(pulse));
-const tag=document.createElement("script");
-tag.onerror=()=>send("error",0);
-tag.src="https://www.youtube.com/iframe_api";
-document.head.append(tag);
+// This bridge is also reachable as a standalone page. Never give the
+// third-party API access to the GitHub Pages origin or its saved sessions.
+if (window.parent!==window && window.origin==="null") {
+  const tag=document.createElement("script");
+  tag.onerror=()=>send("error",0);
+  tag.src="https://www.youtube.com/iframe_api";
+  document.head.append(tag);
+}

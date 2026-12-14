@@ -16,11 +16,11 @@
 .sr,#status:not([data-kind=error]) {position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;white-space:nowrap;clip-path:inset(50%);pointer-events:none}
 body {margin:0;min-height:100vh;background:var(--bg)}
 main {max-width:1512px;margin:auto;padding:clamp(16px,3vw,48px) clamp(18px,4vw,70px) 25px}
-button,input,textarea {border:0;outline:0;background:none;color:inherit;font:inherit;margin:0;padding:0;min-width:0}
+button,input {border:0;outline:0;background:none;color:inherit;font:inherit;margin:0;padding:0;min-width:0}
 button {display:inline-flex;align-items:center;justify-content:center;cursor:pointer;flex:none;transition:background .15s,color .15s,transform .15s;-webkit-tap-highlight-color:transparent}
 button:disabled {opacity:.38;cursor:default}
 button:active:not(:disabled) {transform:scale(.94)}
-button:focus-visible,input[type=range]:focus-visible,textarea:focus-visible {outline:2px solid var(--accent);outline-offset:3px}
+button:focus-visible,input[type=range]:focus-visible {outline:2px solid var(--accent);outline-offset:3px}
 svg {width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.75;stroke-linecap:round;stroke-linejoin:round;flex:none;pointer-events:none}
 header,.brand,.top-actions,#viewers,.bar,.timer,.sound,#add,label {display:flex;align-items:center}
 header {justify-content:space-between;margin-bottom:clamp(15px,2.4vw,30px);gap:12px}
@@ -36,12 +36,10 @@ header {justify-content:space-between;margin-bottom:clamp(15px,2.4vw,30px);gap:1
 .avatar.more {color:var(--ink);background:#48484e}
 #status[data-kind=error] {flex:none;font-size:12px;color:#ff8294;font-weight:550;max-width:130px;text-align:right}
 .top-actions:has(#status[data-kind=error]) #viewers {display:none}
-#install {display:block;width:100%;min-height:54px;margin-bottom:15px;padding:10px 12px;border-radius:10px;background:var(--panel);font:13px/1.45 monospace}
 .layout {display:grid;grid-template-columns:minmax(0,1.93fr) minmax(320px,1fr);gap:clamp(20px,3vw,42px);align-items:start}
 #screen {min-width:0}
-#stage {position:relative;width:100%;overflow:hidden;aspect-ratio:16/9;min-height:200px;border-radius:19px;background:#0a0a0b;isolation:isolate}
-#poster,#media,#message,#media iframe,#media video {position:absolute;width:100%;height:100%;inset:0;border:0}
-#poster {background:url("./poster.svg") center/cover no-repeat}
+#stage {position:relative;width:100%;overflow:hidden;aspect-ratio:16/9;min-height:200px;border-radius:19px;background:#2c2c2e;isolation:isolate}
+#media,#message,#media iframe,#media video {position:absolute;width:100%;height:100%;inset:0;border:0}
 #media {background:#050506}
 #media video {object-fit:contain;cursor:pointer}
 #message {display:flex;flex-direction:column;justify-content:center;align-items:center;gap:12px;padding:15px;text-align:center;overflow-wrap:anywhere;background:#1c1c1f}
@@ -57,8 +55,6 @@ header {justify-content:space-between;margin-bottom:clamp(15px,2.4vw,30px);gap:1
 .bar {gap:6px;min-height:40px}
 .icon {width:39px;height:39px;border-radius:50%;color:var(--ink)}
 .icon:not(:disabled):hover {color:#fff;background:#ffffff14}
-#copy {color:var(--subtle)}
-#copy svg {width:18px;height:18px}
 #play svg {width:24px;height:24px}
 .stretch {flex:auto}
 .timer {font-variant-numeric:tabular-nums;font-size:13px;white-space:nowrap;gap:7px;padding-left:7px;color:var(--ink)}

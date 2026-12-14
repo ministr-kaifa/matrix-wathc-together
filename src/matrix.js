@@ -12,6 +12,24 @@ const userId = value => typeof value === "string" && /^@[^:\s\u0000-\u001f]+:[^\
 const segment = encodeURIComponent;
 const query = values => "?" + new URLSearchParams(values);
 
+// All projects under this GitHub Pages host share storage. Never reuse
+// credentials across widgets, rooms, or accounts supplied by Element.
+const SESSION_PREFIX = "watch-together:matrix:v1:";
+function sessionKey({room,user,widget}) {
+  return SESSION_PREFIX + JSON.stringify([MATRIX_ORIGIN,room||"",user||"",widget||"watch-together"]);
+}
+function forgetToken(token) {
+  if (!token) return;
+  try {
+    for (const key of Object.keys(localStorage)) {
+      if (!key.startsWith(SESSION_PREFIX)) continue;
+      try {
+        if (JSON.parse(localStorage.getItem(key))?.token===token) localStorage.removeItem(key);
+      } catch { /* Corrupt entry or restricted WebView storage. */ }
+    }
+  } catch { /* Storage is optional in private browsing. */ }
+}
+
 export function trustedOrigin(value) {
   if (value == null) return MATRIX_ORIGIN;
   return value === MATRIX_ORIGIN || value === MATRIX_ORIGIN + "/" ? MATRIX_ORIGIN : null;
@@ -75,7 +93,17 @@ export class Session {
       throw err;
     });
   }
-  async login(token, enteredRoom) {
+  restore() {
+    if (!trustedOrigin(this.initial.base)) return null;
+    let saved;
+    try { saved=JSON.parse(localStorage.getItem(sessionKey(this.initial))); }
+    catch { return null; }
+    if (!userId(saved?.user) || !roomId(saved.room) || typeof saved.token!=="string"
+        || (this.initial.user && this.initial.user!==saved.user)
+        || (this.initial.room && this.initial.room!==saved.room)) return null;
+    return this.login(saved.token,saved.room,saved.user);
+  }
+  async login(token, enteredRoom, savedUser) {
     const room = String(this.initial.room || enteredRoom || "").trim();
     token = String(token||"").trim();
     const origin = trustedOrigin(this.initial.base);
@@ -88,12 +116,9 @@ export class Session {
     try {
       const me = await this.request(c, CLIENT+"/account/whoami");
       if (!userId(me?.user_id)) throw new Error("Сервер Matrix не вернул пользователя.");
-      if (this.initial.user && this.initial.user!==me.user_id) throw new Error("Этот токен принадлежит другому аккаунту Matrix.");
-      const roomPath=CLIENT+"/rooms/"+segment(room);
+      if ((this.initial.user && this.initial.user!==me.user_id) || (savedUser && savedUser!==me.user_id)) throw new Error("Этот токен принадлежит другому аккаунту Matrix.");
       const membership=await this.request(c,membersPath(room,me.user_id));
       if (membership?.membership!=="join") throw new Error("Сначала вступи в эту комнату в Matrix.");
-      const encrypted=await this.request(c,roomPath+"/state/"+ENCRYPTION).then(()=>true,err=>{if(err.status===404) return false; throw err;});
-      if (encrypted) throw new Error("Эта комната зашифрована. Открой незашифрованную комнату Matrix.");
       if (this.conn!==c) return;
       this.params={...this.initial,room,user:me.user_id,widget:this.initial.widget||"watch-together"};
       this.embedded=true;
@@ -105,6 +130,8 @@ export class Session {
       this.pending=[];
       this.seen.clear();
       c.active=true;
+      try { localStorage.setItem(sessionKey(this.initial),JSON.stringify({room,user:me.user_id,token})); }
+      catch { this.notify("Браузер не разрешил сохранить токен."); }
       this.status("waiting","Подключение…");
       this.onConnection?.(true);
       this.api=this.viewerApi(c,membership);
@@ -114,6 +141,7 @@ export class Session {
       void this.follow(c);
     } catch (err) {
       if (this.conn!==c) return;
+      if (err.status===401) forgetToken(c.token);
       c.token="";
       c.controller.abort();
       this.conn=null;
@@ -126,6 +154,7 @@ export class Session {
   disconnect(error) {
     const c=this.conn;
     if(c) {
+      forgetToken(c.token);
       this.viewers?.stop();
       c.active=false;
       c.controller.abort();
@@ -199,8 +228,9 @@ export class Session {
         const joined=data.rooms?.join?.[c.room];
         if(data.rooms?.leave?.[c.room]) {this.disconnect("Эта комната больше недоступна."); return;}
         const incoming=joined?.timeline?.events||[];
-        if ([...(joined?.state?.events||[]), ...incoming].some(e=>e.type===ENCRYPTION)) {
-          this.disconnect("В комнате включили шифрование."); return;
+        if (!c.encrypted && [...(joined?.state?.events||[]), ...incoming].some(e=>e.type===ENCRYPTION)) {
+          c.encrypted=true;
+          this.notify("Очередь и зрители видны серверу без сквозного шифрования.");
         }
         if(first || joined?.timeline?.limited) {
           try {
@@ -232,6 +262,8 @@ export class Session {
   }
   async sendEvent(c,type,body) {
     if(!c || this.conn!==c || !c.active) throw new Error("Нет подключения к комнате.");
+    // Only the two Watch Together protocols use plaintext, never chat messages.
+    if (!timelineTypes.includes(type)) throw new Error("Недопустимый тип события.");
     const ack=await this.request(c,CLIENT+"/rooms/"+segment(c.room)+"/send/"+segment(type)+"/"+crypto.randomUUID(),"PUT",body);
     if(!ack?.event_id || this.conn!==c) throw new Error("Нет подтверждения от Matrix.");
     return {...ack,room_id:c.room};

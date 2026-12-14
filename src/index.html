@@ -13,7 +13,6 @@
 </head>
 <body>
   <svg class="defs" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
-    <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="12" height="12" rx="3"/><path d="M15 5V4a2 2 0 0 0-2-2H5a3 3 0 0 0-3 3v8a2 2 0 0 0 2 2h1"/></symbol>
     <symbol id="i-queue" viewBox="0 0 24 24"><path d="M3 5h17M3 12h10M3 19h8"/><path d="M16 12l6 4-6 4z"/></symbol>
     <symbol id="i-link" viewBox="0 0 24 24"><path d="M10 14l4-4M7.5 10l-2 2a4.6 4.6 0 0 0 6.5 6.5l2-2M16.5 14l2-2A4.6 4.6 0 0 0 12 5.5l-2 2"/></symbol>
     <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
@@ -38,10 +37,8 @@
         <div id="viewers" role="list" aria-label="Зрители" hidden></div>
         <span id="status" role="status"></span>
         <button id="authToggle" type="button" hidden>Войти</button>
-        <button id="copy" class="icon" type="button" aria-label="Скопировать ссылку на комнату"><svg><use href="#i-copy"/></svg></button>
       </div>
     </header>
-    <textarea id="install" rows="2" readonly aria-label="Ссылка на комнату" hidden></textarea>
     <section id="authPanel" class="auth-panel" aria-label="Подключение к Matrix" hidden>
       <a id="external" class="auth-external" target="_blank" rel="noopener noreferrer" hidden>Открыть в браузере</a>
       <form id="authForm" autocomplete="off" hidden>
@@ -54,7 +51,6 @@
     <div class="layout" id="layout">
       <section id="screen" aria-label="Видеоплеер">
         <div id="stage">
-          <div id="poster" aria-hidden="true"></div>
           <div id="media" hidden></div>
           <div id="message" hidden>
             <strong id="messageTitle"></strong>
