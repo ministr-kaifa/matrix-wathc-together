@@ -73,23 +73,9 @@ const profiles = new Map();
 let viewers = [], drag = null;
 const session = new Session(params,{render,status,notify,viewers:renderViewers,onConnection:updateAuth});
 let signedIn=false;
-const inFrame=window.parent!==window.self;
-function publicLink(room=session.params.room || params.room, widget=session.params.widget || params.widget) {
-  const u=new URL(location.href);
-  u.search="";
-  const fragment=new URLSearchParams();
-  if(room) fragment.set("roomId",room);
-  if(widget && widget!=="watch-together") fragment.set("widgetId",widget);
-  u.hash=fragment.toString() ? "/?"+fragment.toString() : "";
-  return u.href;
-}
 function authOpen(open) {
   show("authPanel",open);
-  if(!open) return;
-  show("authForm",!inFrame);
-  show("external",inFrame);
   show("authRoomLabel",!params.room);
-  if(inFrame) { const u=new URL(publicLink()); const f=new URLSearchParams(u.hash.slice(3)); if(params.user) f.set("userId",params.user); u.hash=f.toString()?"/?"+f:""; el("external").href=u.href; }
 }
 function updateAuth(connected,error) {
   signedIn=connected;
@@ -101,7 +87,7 @@ function updateAuth(connected,error) {
 el("authToggle").onclick=()=>signedIn ? session.disconnect() : authOpen(el("authPanel").hidden);
 el("authForm").onsubmit=async e=>{
   e.preventDefault();
-  if(inFrame || el("authSubmit").disabled) return;
+  if(el("authSubmit").disabled) return;
   const token=el("authToken").value;
   el("authToken").value="";
   el("authSubmit").disabled=true;
@@ -468,11 +454,9 @@ function resumeAfterBackground() {
 document.addEventListener("visibilitychange",resumeAfterBackground);
 window.addEventListener("pageshow",resumeAfterBackground);
 render(session.state);
-if (!inFrame) {
-  const restoring=session.restore();
-  if (restoring) {
-    authOpen(false);
-    restoring.catch(err=>updateAuth(false,err.message));
-  }
+const restoring=session.restore();
+if (restoring) {
+  authOpen(false);
+  restoring.catch(err=>updateAuth(false,err.message));
 }
 setInterval(()=>{player.tick();updateTime();},350);

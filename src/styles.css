@@ -188,11 +188,10 @@ tr.dragging,tr.dragging .grip {cursor:grabbing}
 
 .auth-panel { margin: 0 0 14px; padding: 14px; border-radius: 12px; background: #1c191c; }
 #authForm { display: flex; flex-wrap: wrap; align-items: end; gap: 10px; }
-#authForm[hidden], .auth-panel [hidden] { display: none; }
+.auth-panel [hidden] { display: none; }
 #authForm label { display: grid; gap: 4px; flex: 1 1 180px; min-width: 0; font-size: 13px; }
 #authForm input { font: inherit; font-size: 16px; height: 44px; padding: 0 10px; min-width: 0; width: 100%; color: #fff; background: #141215; border: 0; border-radius: 8px; }
-#authForm button, .auth-external, #authToggle { min-height: 44px; padding-inline: 12px; }
-.auth-external { display: inline-flex; align-items: center; color: #fff; text-decoration: none; background: #b9002a; border-radius: 8px; }
+#authForm button, #authToggle { min-height: 44px; padding-inline: 12px; }
 #authError { margin: 8px 0 0; color: #ff9aaf; font-size: 13px; }
 #authError:empty { display: none; }
 #authToggle { border: 0; background: transparent; color: inherit; cursor: pointer; font: inherit; font-size: 13px; }

@@ -40,8 +40,7 @@
       </div>
     </header>
     <section id="authPanel" class="auth-panel" aria-label="Подключение к Matrix" hidden>
-      <a id="external" class="auth-external" target="_blank" rel="noopener noreferrer" hidden>Открыть в браузере</a>
-      <form id="authForm" autocomplete="off" hidden>
+      <form id="authForm" autocomplete="off">
         <label id="authRoomLabel"><span>ID комнаты</span><input id="authRoom" placeholder="!…" maxlength="512" spellcheck="false" autocapitalize="off"></label>
         <label><span>Токен Matrix</span><input id="authToken" type="password" maxlength="4096" autocomplete="off" spellcheck="false" autocapitalize="off" required></label>
         <button type="submit" class="primary" id="authSubmit">Подключиться</button>
