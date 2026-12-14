@@ -149,9 +149,18 @@ export class Viewers {
     }
     this.check();
     this.timer=setInterval(()=>this.check(),5000);
-    document.addEventListener("visibilitychange",()=>this.check());
-    window.addEventListener("pagehide",()=>this.leave());
-    window.addEventListener("pageshow",()=>this.check());
+    this.visibility=()=>this.check();
+    this.pagehide=()=>this.leave();
+    document.addEventListener("visibilitychange",this.visibility);
+    window.addEventListener("pagehide",this.pagehide);
+    window.addEventListener("pageshow",this.visibility);
+  }
+  stop() {
+    this.started=false; this.active=false; this.canDownload=false;
+    clearInterval(this.timer); clearTimeout(this.scheduled);
+    document.removeEventListener("visibilitychange",this.visibility);
+    window.removeEventListener("pagehide",this.pagehide);
+    window.removeEventListener("pageshow",this.visibility);
   }
   member(e) {
     if (!e || !validUser(this.params.user) || e.type!==MEMBER ||
@@ -237,6 +246,7 @@ export class Viewers {
     }).catch(()=>{});
   }
   paint() {
+    if (!this.started) return;
     const data=this.roster.list();
     for (const p of data) if (this.authors.has(p.id)) this.authors.set(p.id,p);
     const authors=[...this.authors.values()].filter(Boolean);

@@ -1,4 +1,4 @@
-import { parseMedia, enqueue, advance, control, reorder, position, widgetParams, command } from "./model.js";
+import { parseMedia, enqueue, advance, control, reorder, position, widgetParams } from "./model.js";
 import { Session } from "./matrix.js";
 import { initials } from "./viewers.js";
 import { Player } from "./player.js";
@@ -59,14 +59,61 @@ const player = new Player(el("media"),{
   ended:finished,
   toggle,
   control:change,
-  blocked:blocked=>show("resume",blocked),
+  blocked:blocked=>{
+    const resume=el("resume");
+    const youtube=active && parseMedia(active.url)?.kind==="youtube";
+    const target=youtube ? el("play").parentElement : el("stage");
+    if (resume.parentElement!==target) target.append(resume);
+    resume.classList.toggle("yt-resume",Boolean(youtube));
+    show("resume",blocked);
+  },
   deviceVolume:()=>show("deviceVolume",true),
 });
 const params = widgetParams(location.href);
 const profiles = new Map();
 let viewers = [], drag = null;
-const session = new Session(params,{render,status,notify,viewers:renderViewers});
-show("copy",!session.embedded);
+const session = new Session(params,{render,status,notify,viewers:renderViewers,onConnection:updateAuth});
+let signedIn=false;
+const inFrame=window.parent!==window.self;
+function publicLink(room=session.params.room || params.room, widget=session.params.widget || params.widget) {
+  const u=new URL(location.href);
+  u.search="";
+  const fragment=new URLSearchParams();
+  if(room) fragment.set("roomId",room);
+  if(widget && widget!=="watch-together") fragment.set("widgetId",widget);
+  u.hash=fragment.toString() ? "/?"+fragment.toString() : "";
+  return u.href;
+}
+function authOpen(open) {
+  show("authPanel",open);
+  if(!open) return;
+  show("authForm",!inFrame);
+  show("external",inFrame);
+  show("authRoomLabel",!params.room);
+  if(inFrame) { const u=new URL(publicLink()); const f=new URLSearchParams(u.hash.slice(3)); if(params.user) f.set("userId",params.user); u.hash=f.toString()?"/?"+f:""; el("external").href=u.href; }
+}
+function updateAuth(connected,error) {
+  signedIn=connected;
+  el("authToggle").textContent=connected?"Выйти":"Войти";
+  show("authToggle",true);
+  show("copy",connected || Boolean(params.room));
+  el("authError").textContent=error||"";
+  authOpen(!connected && (Boolean(error)||Boolean(params.room)));
+}
+el("authToggle").onclick=()=>signedIn ? session.disconnect() : authOpen(el("authPanel").hidden);
+el("authForm").onsubmit=async e=>{
+  e.preventDefault();
+  if(inFrame || el("authSubmit").disabled) return;
+  const token=el("authToken").value;
+  el("authToken").value="";
+  el("authSubmit").disabled=true;
+  el("authError").textContent="";
+  try { await session.login(token,el("authRoom").value); }
+  catch(err) { el("authError").textContent=err.message; }
+  finally { el("authSubmit").disabled=false; }
+};
+updateAuth(false);
+authOpen(true);
 if (/iP(ad|hone|od)/.test(navigator.userAgent) || (navigator.platform==="MacIntel" && navigator.maxTouchPoints>1)) {
   show("deviceVolume",true);
 }
@@ -85,7 +132,7 @@ function skip() {
   if (active) session.apply(s=>advance(s,active.id));
 }
 function finished() {
-  if (!active || !session.state.playback?.playing || finishTimer || !session.writable) return;
+  if (document.hidden || !active || !session.state.playback?.playing || finishTimer || !session.writable) return;
   const id = active.id, rev = session.state.playback.rev;
   finishTimer = setTimeout(()=>{
     finishTimer = null;
@@ -362,7 +409,7 @@ el("add").onsubmit=e=>{
   e.preventDefault();
   const url=el("url").value.trim();
   try {
-    const next=enqueue(session.state,url,Date.now(),session.embedded ? params.user : undefined);
+    const next=enqueue(session.state,url,Date.now(),session.embedded ? session.params.user : undefined);
     const media=parseMedia(url);
     allowed.add(media.origin);
     if (session.apply(()=>next)) {
@@ -407,7 +454,7 @@ el("fullscreen").onclick=async()=>{
   const section=el("screen");
   if (section.classList.contains("expanded")) return section.classList.remove("expanded");
   if (document.fullscreenElement) return document.exitFullscreen();
-  try { await section.requestFullscreen(); }
+  try { if(section.requestFullscreen) await section.requestFullscreen(); else if(player.video?.webkitEnterFullscreen) player.video.webkitEnterFullscreen(); else section.classList.add("expanded"); }
   catch { section.classList.add("expanded"); }
 };
 document.addEventListener("keydown",e=>{
@@ -418,7 +465,7 @@ document.addEventListener("keydown",e=>{
   }
 });
 el("copy").onclick=async()=>{
-  const line=command(location.href);
+  const line=publicLink();
   try {
     await navigator.clipboard.writeText(line);
     notify("Скопировано");
@@ -428,5 +475,12 @@ el("copy").onclick=async()=>{
     el("install").select();
   }
 };
+function resumeAfterBackground() {
+  if (document.hidden) return;
+  player.sample=null;
+  player.sync(session.state.playback,true);
+}
+document.addEventListener("visibilitychange",resumeAfterBackground);
+window.addEventListener("pageshow",resumeAfterBackground);
 render(session.state);
 setInterval(()=>{player.tick();updateTime();},350);

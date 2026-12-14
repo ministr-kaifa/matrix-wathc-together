@@ -1,142 +1,248 @@
-import { Viewers } from "./viewers.js";
-import { WidgetApi } from "matrix-widget-api";
+import { Viewers, PRESENCE_TYPE } from "./viewers.js";
 import { EVENT_TYPE, decode, empty, merge } from "./model.js";
 
-function webOrigin(raw) {
-  if (!raw) return null;
-  try {
-    const u = new URL(raw);
-    if (u.protocol === "https:" || u.protocol === "http:") return u.origin;
-  } catch { /* Element Desktop may have an opaque origin */ }
-  return null;
+export const MATRIX_ORIGIN = "https://zverevo.bazagon.link";
+const CLIENT = "/_matrix/client/v3";
+const ENCRYPTION = "m.room.encryption";
+const MEMBER = "m.room.member";
+const types = [EVENT_TYPE, PRESENCE_TYPE, ENCRYPTION];
+const timelineTypes = [EVENT_TYPE, PRESENCE_TYPE];
+const roomId = value => typeof value === "string" && /^![^\s/?#%\u0000-\u001f]{1,511}$/.test(value);
+const userId = value => typeof value === "string" && /^@[^:\s\u0000-\u001f]+:[^\s\u0000-\u001f]+$/.test(value);
+const segment = encodeURIComponent;
+const query = values => "?" + new URLSearchParams(values);
+
+export function trustedOrigin(value) {
+  if (value == null) return MATRIX_ORIGIN;
+  return value === MATRIX_ORIGIN || value === MATRIX_ORIGIN + "/" ? MATRIX_ORIGIN : null;
 }
 
-function establishApi(params) {
-  let origin = webOrigin(params.parent) || webOrigin(document.referrer);
-  const api = new WidgetApi(params.widget, origin || "*");
-  // SDK 1.20 checks widgetId, not WindowProxy. Reject messages from child
-  // players, popups and siblings even if they can guess a widgetId.
-  window.addEventListener("message", e=>{
-    if (!["toWidget","fromWidget"].includes(e.data?.api)) return;
-    if (e.source !== window.parent || (origin && e.origin !== origin)) {
-      e.stopImmediatePropagation();
-      return;
-    }
-    if (!origin && e.data.widgetId === params.widget) {
-      origin = e.origin;
-      if (webOrigin(origin)) api.transport.targetOrigin = origin;
-    }
-  },true);
-  api.requestCapabilityToSendEvent(EVENT_TYPE);
-  api.requestCapabilityToReceiveEvent(EVENT_TYPE);
-  return api;
+function matrixError(status, data) {
+  const err = new Error("Ошибка Matrix.");
+  err.status = status;
+  err.retryAfter = Number(data?.retry_after_ms) || 0;
+  return err;
+}
+export async function matrixRequest(origin, path, token, signal, method = "GET", body, blob = false) {
+  const trusted = trustedOrigin(origin);
+  if (!trusted || !token || !path.startsWith("/_matrix/") || path.includes("\\")) throw new Error("Недоверенный адрес Matrix.");
+  const url = new URL(path, trusted);
+  if (url.origin !== trusted) throw new Error("Недоверенный адрес Matrix.");
+  const headers = { Authorization: "Bearer " + token };
+  if (body !== undefined) headers["Content-Type"] = "application/json";
+  const res = await fetch(url, {
+    method, headers, signal, credentials: "omit", redirect: "error", cache: "no-store",
+    referrerPolicy: "no-referrer", ...(body === undefined ? {} : {body:JSON.stringify(body)}),
+  });
+  if (!res.ok) throw matrixError(res.status, await res.json().catch(()=>null));
+  if (!blob) return res.json();
+  if (Number(res.headers.get("content-length")) > 2 * 1024 * 1024) throw new Error("Изображение слишком большое.");
+  return res.blob();
+}
+function membersPath(room, user) {
+  return CLIENT + "/rooms/" + segment(room) + "/state/" + MEMBER + "/" + segment(user);
 }
 
 export class Session {
   state = empty();
   committed = empty();
   pending = [];
-  ready = false;
+  ready = true;
   online = navigator.onLine;
-  historyBusy = false;
   seen = new Set();
   client = crypto.randomUUID();
-  constructor(params, {render,status,notify,viewers}) {
-    this.params = params;
+  embedded = false;
+  constructor(params, {render,status,notify,viewers,onConnection}) {
+    this.initial = params;
+    this.params = {...params};
     this.render = render;
     this.status = status;
     this.notify = notify;
-    this.embedded = window.parent !== window.self && Boolean(params.widget);
-    if (!this.embedded) {
-      this.ready = true;
-      status("local", "Личный просмотр");
-      return;
-    }
-    status("waiting","Подключение…");
-    this.api = establishApi(params);
-    if (typeof viewers==="function") this.viewers = new Viewers(this,viewers);
-    this.api.on("action:send_event", e=>{
-      e.preventDefault();
-      this.api.transport.reply(e.detail,{});
-      this.viewers?.receive(e.detail.data);
-      if (this.ready) this.consume(e.detail.data);
-    });
-    this.api.on("action:theme_change", e=>{
-      e.preventDefault();
-      this.api.transport.reply(e.detail,{});
-    });
-    this.api.once("ready",()=>this.onReady());
-    this.waitTimer = setTimeout(()=>{
-      if (!this.ready) status("error","Нет связи с Element","Разреши виджету доступ в Element или перезагрузи его.");
-    },15000);
-    this.api.start();
-    if (new URL(location.href).searchParams.get("waitForIframeLoad") === "false") {
-      window.addEventListener("load",()=>this.api.sendContentLoaded().catch(()=>{}),{once:true});
-    }
-    window.addEventListener("offline",()=>{
-      this.online = false;
-      this.viewers?.check();
-      status("error","Без сети","После подключения очередь обновится автоматически.");
-      render(this.state);
-    });
-    window.addEventListener("online",()=>{
-      this.online = true;
-      this.viewers?.check();
-      if (this.ready) this.refresh(true);
-    });
-    document.addEventListener("visibilitychange",()=>{
-      if (!document.hidden && this.ready && this.online) this.refresh(false);
+    this.renderViewers = viewers;
+    this.onConnection = onConnection;
+    this.embedded = Boolean(params.room);
+    this.ready = !this.embedded;
+    status(this.embedded?"waiting":"local",this.embedded?"":"");
+    window.addEventListener("offline",()=>{this.online=false; this.viewers?.check(); if(this.conn?.active) this.status("error","Без сети"); this.render(this.state);});
+    window.addEventListener("online",()=>{this.online=true; this.wake(); this.render(this.state);});
+    window.addEventListener("pageshow",()=>this.wake());
+    document.addEventListener("visibilitychange",()=>{if(!document.hidden) this.wake();});
+  }
+  get writable() { return this.ready && (!this.embedded || (this.online && this.conn?.active)); }
+  request(c, path, method, body, blob) {
+    return matrixRequest(c.origin,path,c.token,c.controller.signal,method,body,blob).catch(err=>{
+      if (err.status===401 && this.conn===c && c.active) this.disconnect("Токен больше не действует.");
+      throw err;
     });
   }
-  get writable() { return this.ready && (!this.embedded || this.online); }
-  async onReady() {
-    clearTimeout(this.waitTimer);
-    const allowed = ["send","receive"].every(d=>this.api.hasCapability("org.matrix.msc2762."+d+".event:"+EVENT_TYPE));
-    if (!allowed) {
-      this.status("error","Нет разрешений","В Element разреши чтение и отправку событий Watch Together, затем перезагрузи виджет.");
-      return;
-    }
-    this.ready = true;
-    this.viewers?.start();
-    await this.refresh(true);
-  }
-  async refresh(askPeer) {
-    if (this.historyBusy || !this.online) return;
-    this.historyBusy = true;
+  async login(token, enteredRoom) {
+    const room = String(this.initial.room || enteredRoom || "").trim();
+    token = String(token||"").trim();
+    const origin = trustedOrigin(this.initial.base);
+    if (!origin) throw new Error("Ссылка указывает на недоверенный сервер Matrix.");
+    if (!roomId(room)) throw new Error("Укажи ID комнаты Matrix, начинающийся с !.");
+    if (!token || token.length>4096 || /\s/.test(token)) throw new Error("Введи токен Matrix.");
+    this.conn?.controller.abort();
+    const c = {origin,room,token,controller:new AbortController(),active:false,failed:0};
+    this.conn=c;
     try {
-      // No room_ids and no timeline:<id>: only the room containing this widget.
-      const events = await this.api.readRoomEvents(EVENT_TYPE,50);
-      if (Array.isArray(events)) {
-        for (const event of events) this.consume(event,true);
-        this.reconcile();
-      }
-      if (this.online) this.status("room","В комнате");
-    } catch {
-      if (this.online) this.status("limited","Без истории","Клиент не передал историю. Очередь можно получить от активных участников.");
-      askPeer = true;
-    } finally {
-      this.historyBusy = false;
+      const me = await this.request(c, CLIENT+"/account/whoami");
+      if (!userId(me?.user_id)) throw new Error("Сервер Matrix не вернул пользователя.");
+      if (this.initial.user && this.initial.user!==me.user_id) throw new Error("Этот токен принадлежит другому аккаунту Matrix.");
+      const roomPath=CLIENT+"/rooms/"+segment(room);
+      const membership=await this.request(c,membersPath(room,me.user_id));
+      if (membership?.membership!=="join") throw new Error("Сначала вступи в эту комнату в Matrix.");
+      const encrypted=await this.request(c,roomPath+"/state/"+ENCRYPTION).then(()=>true,err=>{if(err.status===404) return false; throw err;});
+      if (encrypted) throw new Error("Эта комната зашифрована. Открой незашифрованную комнату Matrix.");
+      if (this.conn!==c) return;
+      this.params={...this.initial,room,user:me.user_id,widget:this.initial.widget||"watch-together"};
+      this.embedded=true;
+      this.ready=false;
+      this.client=crypto.randomUUID();
+      this.online=navigator.onLine;
+      this.state=empty();
+      this.committed=empty();
+      this.pending=[];
+      this.seen.clear();
+      c.active=true;
+      this.status("waiting","Подключение…");
+      this.onConnection?.(true);
+      this.api=this.viewerApi(c,membership);
+      this.viewers=new Viewers(this,this.renderViewers);
+      this.viewers.start();
       this.render(this.state);
-    }
-    // Element may expose only the loaded slice of the timeline.
-    if (askPeer && this.online && Date.now()-(this.lastHello||0)>4000) {
-      this.lastHello = Date.now();
-      this.send({kind:"hello"}).catch(()=>{
-        this.status("error","Не удалось отправить","Проверь сеть и разрешение на отправку событий в этой комнате.");
-      });
+      void this.follow(c);
+    } catch (err) {
+      if (this.conn!==c) return;
+      c.token="";
+      c.controller.abort();
+      this.conn=null;
+      if (err.status===401) throw new Error("Matrix не принял этот токен.");
+      if (err.status===403 || err.status===404) throw new Error("У токена нет доступа к этой комнате Matrix.");
+      if (err instanceof TypeError) throw new Error("Не удалось связаться с сервером Matrix.");
+      throw err;
     }
   }
-  async send(body) {
-    const ack = await this.api.sendRoomEvent(EVENT_TYPE, {
-      v:1, widget:this.params.widget, client:this.client, ...body,
+  disconnect(error) {
+    const c=this.conn;
+    if(c) {
+      this.viewers?.stop();
+      c.active=false;
+      c.controller.abort();
+      clearTimeout(c.timer);
+      clearTimeout(c.responseTimer);
+      c.token="";
+    }
+    this.conn=null;
+    this.viewers=null;
+    this.api=null;
+    this.params={...this.initial};
+    this.ready=!this.initial.room;
+    this.embedded=Boolean(this.initial.room);
+    this.state=empty();
+    this.committed=empty();
+    this.pending=[];
+    this.seen.clear();
+    this.renderViewers?.([],[]);
+    this.status(this.ready?"local":"waiting","");
+    this.onConnection?.(false,error);
+    this.render(this.state);
+  }
+  viewerApi(c,membership) {
+    return {
+      requestCapabilityToSendEvent(){},requestCapabilityToReceiveEvent(){},requestCapabilityToReceiveState(){},requestCapability(){},on(){},
+      hasCapability:()=>true,
+      readStateEvents:async()=>[{type:MEMBER, state_key:this.params.user, room_id:c.room, content:membership}],
+      sendRoomEvent:(type,body)=>this.sendEvent(c,type,body),
+      readRoomEvents:(type,limit)=>this.history(c,[type],limit,1),
+      downloadFile:async uri=>{
+        const parts=uri.slice(6).split("/");
+        const path="/_matrix/client/v1/media/thumbnail/"+parts.map(segment).join("/")+
+          query({width:72,height:72,method:"crop",allow_redirect:"false",allow_remote:"true"});
+        return {file:await this.request(c,path,"GET",undefined,true)};
+      },
+    };
+  }
+  async history(c,eventTypes=timelineTypes,limit=75,pages=4) {
+    const out=[];
+    const path=CLIENT+"/rooms/"+segment(c.room)+"/messages";
+    let from;
+    for(let i=0;i<pages;i++) {
+      const response=await this.request(c,path+query({dir:"b",limit,filter:JSON.stringify({types:eventTypes}),...(from?{from}:{})}));
+      const items=Array.isArray(response.chunk)?response.chunk:[];
+      out.push(...items);
+      if(!response.end || response.end===from || !items.length) break;
+      from=response.end;
+    }
+    return out;
+  }
+  wake() {
+    const c=this.conn;
+    if (c?.active && this.online && !c.following) {
+      clearTimeout(c.timer);
+      void this.follow(c);
+    }
+  }
+  async follow(c) {
+    if(c.following || !c.active) return;
+    c.following=true;
+    const filter=JSON.stringify({
+      presence:{types:[]},account_data:{types:[]},
+      room:{rooms:[c.room],state:{types:[ENCRYPTION]},timeline:{types,limit:50},
+        ephemeral:{types:[]},account_data:{types:[]},include_leave:true},
     });
-    if (!ack?.event_id || (this.params.room && ack.room_id && ack.room_id !== this.params.room)) {
-      throw new Error("Нет подтверждения от Matrix.");
-    }
+    try {
+      while(this.conn===c && c.active && this.online) {
+        const first=!c.since;
+        const data=await this.request(c,CLIENT+"/sync"+query({filter,timeout:first?0:25000,set_presence:"offline",...(c.since?{since:c.since}:{})}));
+        if(this.conn!==c) return;
+        const joined=data.rooms?.join?.[c.room];
+        if(data.rooms?.leave?.[c.room]) {this.disconnect("Эта комната больше недоступна."); return;}
+        const incoming=joined?.timeline?.events||[];
+        if ([...(joined?.state?.events||[]), ...incoming].some(e=>e.type===ENCRYPTION)) {
+          this.disconnect("В комнате включили шифрование."); return;
+        }
+        if(first || joined?.timeline?.limited) {
+          try {
+            const previous=await this.history(c);
+            if(this.conn!==c) return;
+            for(const e of previous.reverse()) this.receive(e,true);
+          } catch(err) {
+            if(this.conn!==c) return;
+            if(err.status!==403) throw err;
+          }
+        }
+        for(const e of incoming) this.receive(e,first);
+        this.ready=true;
+        this.viewers?.check();
+        this.reconcile();
+        if(typeof data.next_batch!=="string" || !data.next_batch) throw new Error("Сервер не вернул next_batch.");
+        c.since=data.next_batch;
+        c.failed=0;
+        this.status("room","В комнате");
+        if(first) this.send({kind:"hello"}).catch(()=>{});
+      }
+    } catch(err) {
+      if(this.conn!==c||!c.active) return;
+      if(err.status===403) {this.disconnect("Нет доступа к комнате Matrix."); return;}
+      this.status("error","Переподключение…");
+      const delay=Math.max(Math.min(err.retryAfter||0,60000),Math.min(15000,1000*2**Math.min(c.failed++,4)));
+      if(this.online) c.timer=setTimeout(()=>this.wake(),delay);
+    } finally { c.following=false; }
   }
-  consume(event, history=false) {
+  async sendEvent(c,type,body) {
+    if(!c || this.conn!==c || !c.active) throw new Error("Нет подключения к комнате.");
+    const ack=await this.request(c,CLIENT+"/rooms/"+segment(c.room)+"/send/"+segment(type)+"/"+crypto.randomUUID(),"PUT",body);
+    if(!ack?.event_id || this.conn!==c) throw new Error("Нет подтверждения от Matrix.");
+    return {...ack,room_id:c.room};
+  }
+  send(body) {
+    return this.sendEvent(this.conn,EVENT_TYPE,{v:1,widget:this.params.widget,client:this.client,...body});
+  }
+  receive(event,history=false) {
+    if(event?.type===PRESENCE_TYPE) {this.viewers?.receive(event); return;}
     if (!event || event.type !== EVENT_TYPE || event.state_key !== undefined
-        || (this.params.room && event.room_id && event.room_id !== this.params.room)) return;
+        || (event.room_id && event.room_id !== this.params.room)) return;
     const c = event.content;
     if (c?.v !== 1 || c.widget !== this.params.widget || typeof c.client !== "string" || c.client.length>128) return;
     if (event.event_id) {
@@ -146,11 +252,12 @@ export class Session {
     }
     if (c.kind==="hello") {
       if (history || c.client===this.client || !this.writable || (!this.committed.queue.length && !this.committed.history?.length && !this.committed.floor)) return;
-      if (this.responseTimer || Date.now()-(this.lastResponse||0)<1500) return;
-      this.responseTimer = setTimeout(()=>{
-        this.responseTimer = null;
-        if (!this.writable) return;
-        this.lastResponse = Date.now();
+      const conn=this.conn;
+      if (conn.responseTimer || Date.now()-(conn.lastResponse||0)<1500) return;
+      conn.responseTimer = setTimeout(()=>{
+        conn.responseTimer = null;
+        if (this.conn!==conn || !this.writable) return;
+        conn.lastResponse = Date.now();
         this.send({kind:"sync", state:this.committed}).catch(()=>{});
       },160+Math.random()*800);
       return;
@@ -159,12 +266,9 @@ export class Session {
     const snapshot = decode(c.state);
     if (!snapshot) return;
     this.committed = merge(this.committed,snapshot);
-    if (!history) {
-      if (this.responseTimer && JSON.stringify(snapshot)===JSON.stringify(this.committed)) {
-        clearTimeout(this.responseTimer);
-        this.responseTimer = null;
-      }
-      this.reconcile();
+    if (!history && this.conn?.responseTimer && JSON.stringify(snapshot)===JSON.stringify(this.committed)) {
+      clearTimeout(this.conn.responseTimer);
+      this.conn.responseTimer=null;
     }
   }
   reconcile() {
@@ -182,21 +286,21 @@ export class Session {
     }
     this.pending.push(next);
     this.reconcile();
-    if (this.pending.length===1) void this.flush();
+    if (this.pending.length===1) void this.flush(this.conn);
     return true;
   }
-  async flush() {
-    while (this.pending.length) {
+  async flush(c) {
+    while (this.conn===c && this.pending.length) {
       const proposed = merge(this.committed,this.pending[0]);
       try {
         await this.send({kind:"update",state:proposed});
+        if(this.conn!==c) return;
         this.committed = merge(this.committed,proposed);
         this.pending.shift();
-        if (this.online) this.status("room","В комнате");
       } catch {
+        if(this.conn!==c) return;
         this.pending.length = 0;
         this.notify("Matrix не подтвердил изменение. Проверь сеть и права в комнате.");
-        if (this.online) void this.refresh(false);
       }
       this.reconcile();
     }

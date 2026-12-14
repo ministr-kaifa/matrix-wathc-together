@@ -1,19 +1,34 @@
 import { position } from "./model.js";
 
-let ytScript;
-function youtubeApi() {
-  if (window.YT?.Player) return Promise.resolve(window.YT);
-  if (!ytScript) {
-    ytScript = new Promise((ok,fail)=>{
-      const tag = document.createElement("script");
-      const timeout = setTimeout(()=>fail(new Error("YouTube не отвечает.")),18000);
-      window.onYouTubeIframeAPIReady = ()=>{ clearTimeout(timeout); ok(window.YT); };
-      tag.onerror = ()=>{ clearTimeout(timeout); fail(new Error("Не удалось загрузить YouTube.")); };
-      tag.src = "https://www.youtube.com/iframe_api";
-      document.head.append(tag);
-    }).catch(e=>{ ytScript = null; throw e; });
-  }
-  return ytScript;
+function youtubeFrame(node,id,handlers) {
+  const iframe=document.createElement("iframe");
+  iframe.title="YouTube";
+  iframe.setAttribute("sandbox","allow-scripts allow-presentation");
+  iframe.allow="autoplay; fullscreen; picture-in-picture; encrypted-media";
+  iframe.allowFullscreen=true;
+  iframe.referrerPolicy="strict-origin-when-cross-origin";
+  iframe.src="./youtube.html#v="+encodeURIComponent(id);
+  let sample={time:0,duration:0,state:-1};
+  const command=(cmd,value)=>iframe.contentWindow?.postMessage({wtPlayer:1,cmd,value},"*");
+  const receive=e=>{
+    if(e.source!==iframe.contentWindow || e.origin!=="null" || e.data?.wtPlayer!==1) return;
+    const {type,data}=e.data;
+    if(type==="ready") handlers.ready();
+    else if(type==="error" && Number.isInteger(data)) handlers.error(data);
+    else if(type==="blocked") handlers.blocked();
+    else if(type==="state" && Number.isInteger(data)) handlers.state(data);
+    else if(type==="sample" && data && Number.isFinite(data.time) && Number.isFinite(data.duration) && Number.isInteger(data.state))
+      sample={time:Math.max(0,data.time),duration:Math.max(0,data.duration),state:data.state};
+  };
+  window.addEventListener("message",receive);
+  node.append(iframe);
+  return {
+    destroy(){window.removeEventListener("message",receive);iframe.remove();},
+    getCurrentTime:()=>sample.time,getDuration:()=>sample.duration,getPlayerState:()=>sample.state,
+    playVideo:()=>command("play"),pauseVideo:()=>command("pause"),
+    seekTo:value=>command("seek",value),setVolume:value=>command("volume",value),
+    mute:()=>command("mute"),unMute:()=>command("unmute"),
+  };
 }
 
 export class Player {
@@ -73,21 +88,12 @@ export class Player {
       this.node.append(v);
       v.src = item.url;
     } else {
-      const mount = document.createElement("div");
-      this.node.append(mount);
-      youtubeApi().then(YT=>{
-        if (!valid()) return;
-        this.yt = new YT.Player(mount, {
-          width:"100%", height:"100%", videoId:item.id, host:"https://www.youtube-nocookie.com",
-          playerVars:{ origin:location.origin, playsinline:1, controls:1, rel:0, autoplay:0 },
-          events:{
-            onReady:ready,
-            onError: e=>fail(e.data===101 || e.data===150 ? "Автор запретил встраивание этого ролика." : "YouTube не может воспроизвести видео (код "+e.data+")."),
-            onAutoplayBlocked:()=>{ if (valid() && this.pb?.playing) this.block(); },
-            onStateChange:e=>{ if (valid() && this.loaded) this.youtubeState(e.data); },
-          },
-        });
-      }).catch(e=>fail(e.message));
+      this.yt=youtubeFrame(this.node,item.id,{
+        ready,
+        error:code=>fail(code===101 || code===150 ? "Автор запретил встраивание этого ролика." : code===153 ? "YouTube требует открыть плеер в браузере." : "YouTube не может воспроизвести видео (код "+code+")."),
+        blocked:()=>{if(valid() && this.pb?.playing) this.block();},
+        state:code=>{if(valid() && this.loaded && !document.hidden) this.youtubeState(code);},
+      });
     }
   }
   block() {
@@ -165,12 +171,12 @@ export class Player {
     if (this.pb.playing===playing || (!playing && this.blocked)) return;
     // Wait out buffering, seeks, and state-change callbacks caused by the SDK.
     this.userCheck = setTimeout(()=>{
-      if (!this.loaded || this.pb?.rev!==expected || this.yt?.getPlayerState()!==code || this.blocked) return;
+      if (document.hidden || !this.loaded || this.pb?.rev!==expected || this.yt?.getPlayerState()!==code || this.blocked) return;
       this.h.control(playing,this.time);
     },Math.max(180,this.guard-Date.now()));
   }
   tick() {
-    if (!this.loaded || !this.pb || this.blocked) return;
+    if (!this.loaded || !this.pb || this.blocked || document.hidden) return;
     const now = Date.now(), actual = this.time, desired = position(this.pb,now);
     if (now < this.guard || now < this.seekGuard) return;
     if (this.yt) {

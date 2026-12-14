@@ -16,8 +16,8 @@ test("canonical public videos only",()=>{
 test("fragment params and clean subpath install command",()=>{
   const base="https://ministr-kaifa.github.io/matrix-wathc-together/";
   assert.equal(command(base+"index.html?scalar_token=secret#/?roomId=!R"),"/addwidget "+base+"#/?widgetId=$matrix_widget_id&roomId=$matrix_room_id&userId=$matrix_user_id");
-  const p=widgetParams(base+"?parentUrl=https%3A%2F%2Fapp.element.io&widgetId=foo#/?userId=%40test%3Aa.test&roomId=%21room");
-  assert.deepEqual(p,{widget:"foo",user:"@test:a.test",room:"!room",parent:"https://app.element.io"});
+  const p=widgetParams(base+"?widgetId=foo#/?userId=%40test%3Aa.test&roomId=%21room&matrix_base_url=https%3A%2F%2Fzverevo.bazagon.link");
+  assert.deepEqual(p,{widget:"foo",user:"@test:a.test",room:"!room",base:"https://zverevo.bazagon.link"});
 });
 test("concurrent viewers enqueue distinct tracks; old snapshots cannot undo a skip",()=>{
   const first=enqueue(empty(),a,start);

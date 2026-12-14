@@ -185,7 +185,7 @@ export function widgetParams(url) {
   const u = new URL(url);
   const fragment = new URLSearchParams(u.hash.replace(/^#\/?\??/,""));
   const value = name => [u.searchParams.get(name),fragment.get(name)].find(s=>s && s.length<=512 && !s.startsWith("$matrix_"));
-  return {widget:value("widgetId"), room:value("roomId"), user:value("userId"), parent:value("parentUrl")};
+  return {widget:value("widgetId"), room:value("roomId") || value("matrix_room_id"), user:value("userId") || value("matrix_user_id"), base:value("matrix_base_url")};
 }
 export function command(url) {
   const u = new URL(url);
