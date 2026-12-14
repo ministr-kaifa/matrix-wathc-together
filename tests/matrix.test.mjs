@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { Session, MATRIX_ORIGIN, matrixRequest, trustedOrigin } from "../src/matrix.js";
-import { EVENT_TYPE, enqueue, control } from "../src/model.js";
+import { Session, MATRIX_ORIGIN, trustedOrigin } from "../src/matrix.js";
+import { EVENT_TYPE, enqueue, control, empty } from "../src/model.js";
 import { PRESENCE_TYPE } from "../src/viewers.js";
 
 const ALICE="@alice:example.org", BOB="@bob:example.org", ROOM="!watch:example.org";
@@ -10,36 +10,10 @@ async function eventually(fn) {
   for(let i=0;i<100;i++){ if(fn()) return; await delay(12); }
   assert.ok(fn(),"Expected Matrix clients to converge");
 }
-async function abortableDelay(signal) {
-  await new Promise((ok,fail)=>{
-    const stop=()=>{clearTimeout(timer); fail(signal.reason);};
-    const timer=setTimeout(()=>{signal.removeEventListener("abort",stop); ok();},12);
-    signal.addEventListener("abort",stop,{once:true});
-    if(signal.aborted) stop();
-  });
-}
 
-test("token auth is limited to the configured HTTPS server and never follows redirects",async t=>{
-  let count=0;
-  t.mock.method(globalThis,"fetch",async (u,o)=>{
-    count++;
-    assert.equal(u.origin,MATRIX_ORIGIN);
-    assert.equal(o.headers.Authorization,"Bearer mock_token");
-    assert.equal(o.redirect,"error");
-    assert.equal(o.credentials,"omit");
-    assert.equal(o.referrerPolicy,"no-referrer");
-    assert.ok(!String(u).includes("mock_token"));
-    return Response.json({user_id:ALICE});
-  });
-  assert.equal(trustedOrigin(MATRIX_ORIGIN+"/"),MATRIX_ORIGIN);
-  for (const origin of ["https://zverevo.bazagon.link.evil.test","http://zverevo.bazagon.link",MATRIX_ORIGIN+"@evil.test",MATRIX_ORIGIN+"/other"]) {
-    await assert.rejects(matrixRequest(origin,"/_matrix/client/v3/account/whoami","mock_token"),/Недоверенный/);
-  }
-  assert.deepEqual(await matrixRequest(MATRIX_ORIGIN,"/_matrix/client/v3/account/whoami","mock_token"),{user_id:ALICE});
-  assert.equal(count,1);
-});
-
-test("two standalone token clients share only one room's queue, recover the history, and keep working when encryption is enabled",async t=>{
+// Test the app adapter, not replacement crypto. The browser test exercises
+// real Matrix JS SDK + Rust crypto against an isolated Synapse.
+function setup(t,open) {
   Object.defineProperty(globalThis,"navigator",{value:{onLine:true},configurable:true});
   globalThis.window=new EventTarget();
   globalThis.document=Object.assign(new EventTarget(),{hidden:false});
@@ -49,100 +23,174 @@ test("two standalone token clients share only one room's queue, recover the hist
     removeItem(key){delete this[key];},
   };
   Object.defineProperty(globalThis,"localStorage",{value:storage,configurable:true});
-  storage.setItem("another-widget",JSON.stringify({token:"bob_mock"}));
-  const saved=()=>Object.entries(storage).filter(([k])=>k.startsWith("watch-together:")).map(([,v])=>JSON.parse(v));
-  const events=[], notices=[];
-  const encryption={type:"m.room.encryption",state_key:"",content:{algorithm:"m.megolm.v1.aes-sha2"}};
-  let encrypted=false, revoked=false, whoami=0;
-  t.mock.method(globalThis,"fetch",async (url, opts)=>{
-    assert.equal(url.origin,MATRIX_ORIGIN);
-    const auth=opts.headers.Authorization;
-    const user=auth==="Bearer bob_mock"?BOB:ALICE;
-    const path=decodeURIComponent(url.pathname);
-    if(revoked && user===BOB) return Response.json({errcode:"M_UNKNOWN_TOKEN"},{status:401});
-    if(path.endsWith("/whoami")) {whoami++;return Response.json({user_id:user});}
-    if(path.includes("/state/m.room.member/")){
-      assert.ok(path.endsWith("/"+user));
-      return Response.json({membership:"join",displayname:user===ALICE?"Alice":"Bob"});
-    }
-    if(path.endsWith("/messages")){
-      assert.ok(path.includes(ROOM));
-      const {types}=JSON.parse(url.searchParams.get("filter"));
-      return Response.json({chunk:events.filter(e=>types.includes(e.type)).slice().reverse()});
-    }
-    if(path.endsWith("/sync")){
-      const {room}=JSON.parse(url.searchParams.get("filter"));
-      assert.deepEqual(room.rooms,[ROOM]);
-      const since=Number(url.searchParams.get("since"));
-      if(url.searchParams.has("since")) await abortableDelay(opts.signal);
-      assert.ok(room.state.types.includes(encryption.type));
-      return Response.json({next_batch:String(events.length),rooms:{join:{[ROOM]:{
-        state:{events:encrypted && !url.searchParams.has("since")?[encryption]:[]},
-        timeline:{events:events.slice(since)},
-      }}}});
-    }
-    if(path.includes("/send/")){
-      assert.ok(path.includes(ROOM));
-      const type=path.split("/send/")[1].split("/")[0];
-      assert.ok(type===EVENT_TYPE || type===PRESENCE_TYPE);
-      assert.equal(opts.method,"PUT");
-      assert.ok(!opts.body.includes("_mock"));
-      const event_id="$"+events.length;
-      events.push({type,event_id,sender:user,origin_server_ts:Date.now(),content:JSON.parse(opts.body)});
-      return Response.json({event_id});
-    }
-    throw new Error("Unexpected request "+path);
-  });
+  const events=[], notices=[], clients=new Set(), calls=[], logouts=[], verified=[], profileReads=[];
+  const fetch=t.mock.method(globalThis,"fetch",async()=>{throw new Error("Unexpected direct REST fallback");});
   const hooks={render(){},status(){},notify(text){notices.push(text);},viewers(){},onConnection(){}};
-  const alice=new Session({room:ROOM,user:ALICE},hooks);
-  const bob=new Session({},hooks);
-  t.after(()=>{alice.disconnect();bob.disconnect();});
-  await assert.rejects(alice.login("bob_mock"),/другому аккаунту/);
-  assert.deepEqual(saved(),[]);
-  assert.equal(events.length,0);
-  await alice.login("alice_mock");
-  await eventually(()=>alice.writable);
-  assert.deepEqual(saved(),[{room:ROOM,user:ALICE,token:"alice_mock"}]);
-  for (const other of [{room:"!other:server"},{user:BOB},{widget:"other"},{base:"https://evil.example"}]) {
-    const unused=new Session({room:ROOM,user:ALICE,...other},hooks);
-    assert.equal(unused.restore(),null);
+  const factory=async options=>{
+    calls.push(options);
+    if(open) return open(options);
+    assert.deepEqual(options.types,[EVENT_TYPE,PRESENCE_TYPE]);
+    assert.equal(options.baseUrl,MATRIX_ORIGIN);
+    const sender=options.userId||BOB;
+    const channel={
+      userId:sender,roomId:options.roomId,encrypted:true,
+      async request(path) {
+        profileReads.push(path);
+        return Response.json({membership:"join",displayname:sender===ALICE?"Alice":"Bob"});
+      },
+      async history({limit}) {
+        return {chunk:events.slice().reverse().slice(0,limit)};
+      },
+      async send(type,content,txnId) {
+        assert.match(txnId,/^[\da-f-]{36}$/);
+        assert.ok([EVENT_TYPE,PRESENCE_TYPE].includes(type));
+        const event={type,content,sender,event_id:"$"+events.length,room_id:options.roomId,origin_server_ts:Date.now()};
+        events.push(event);
+        for (const listener of clients) listener.onEvent(event);
+        return {event_id:event.event_id};
+      },
+      verify(){verified.push(sender);},
+      logout(){logouts.push(sender);options.onLogout();},
+      close(){clients.delete(options);},
+    };
+    clients.add(options);
+    return channel;
+  };
+  const make=(params={user:ALICE,room:ROOM})=>{
+    const s=new Session(params,hooks,factory);
+    t.after(()=>s.disconnect());
+    return s;
+  };
+  t.after(()=>assert.equal(fetch.mock.callCount(),0));
+  return {make,storage,events,notices,calls,logouts,verified,profileReads};
+}
+
+test("untrusted hosts and malformed room/account scopes never open the shared login",async t=>{
+  const {make,calls}=setup(t);
+  assert.equal(trustedOrigin(MATRIX_ORIGIN+"/"),MATRIX_ORIGIN);
+  for (const base of ["https://zverevo.bazagon.link.evil.test","http://zverevo.bazagon.link",MATRIX_ORIGIN+"@evil.test",MATRIX_ORIGIN+"/other"]) {
+    await assert.rejects(make({base,room:ROOM,user:ALICE}).login(),/недоверенный/);
   }
-  assert.equal(whoami,2);
-  assert.equal(notices.length,0);
-  encrypted=true;
-  events.push(encryption);
-  await eventually(()=>alice.conn?.encrypted && alice.writable);
+  await assert.rejects(make({room:ROOM,user:"alice"}).login(),/пользователя/);
+  await assert.rejects(make({}).login("bad"),/комнаты/);
+  assert.equal(calls.length,0);
+});
+
+test("wrong account, wrong room or an unverified encryption mode cannot enable controls",async t=>{
+  const channel={userId:BOB,roomId:ROOM,encrypted:true,close(){}};
+  const {make}=setup(t,()=>channel);
+  const a=make();
+  await assert.rejects(a.login(),/другой аккаунт/);
+  assert.equal(a.writable,false);
+  channel.userId=ALICE;
+  channel.roomId="!other:test";
+  await assert.rejects(a.login(),/комнату/);
+  channel.roomId=ROOM;
+  channel.encrypted=undefined;
+  await assert.rejects(a.login(),/комнату/);
+  assert.equal(a.writable,false);
+});
+
+test("queue, play/pause, presence and history share one SDK session per viewer without direct REST",async t=>{
+  const {make,storage,events,notices,calls,verified,logouts,profileReads}=setup(t);
+  const old="watch-together:matrix:v1:";
+  storage.setItem(old+"1",JSON.stringify({user:ALICE,token:"legacy-alice"}));
+  storage.setItem(old+"2",JSON.stringify({user:BOB,token:"legacy-bob"}));
+  storage.setItem("other",JSON.stringify({user:ALICE}));
+  const alice=make(),bob=make({});
+  await alice.login();
+  await eventually(()=>alice.writable);
+  assert.equal(storage.getItem(old+"1"),null);
+  assert.ok(storage.getItem(old+"2"));
+  assert.ok(storage.getItem("other"));
+  assert.ok(profileReads[0].endsWith("/state/m.room.member/"+encodeURIComponent(ALICE)));
   await assert.rejects(alice.sendEvent(alice.conn,"m.room.message",{body:"blocked"}),/Недопустимый/);
-  assert.equal(events.filter(e=>e.type==="m.room.message").length,0);
   assert.ok(alice.apply(s=>enqueue(s,"https://files.example.org/watch.webm",Date.now(),alice.params.user)));
   await eventually(()=>events.some(e=>e.type===EVENT_TYPE&&e.content.kind==="update"));
-  await bob.login("bob_mock",ROOM);
+  await bob.login(ROOM);
   await eventually(()=>bob.writable&&bob.state.queue.length===1);
   assert.equal(bob.state.queue[0].by, ALICE);
-  assert.ok(bob.conn.encrypted);
-  assert.equal(notices.filter(text=>text.includes("без сквозного шифрования")).length,2);
-  assert.equal(saved().length,2);
-  const resumed=new Session({},hooks);
-  t.after(()=>resumed.disconnect());
-  await resumed.restore();
-  await eventually(()=>resumed.writable && resumed.state.queue.length===1);
-  assert.equal(whoami,4);
-  assert.equal(resumed.params.user,BOB);
-  assert.equal(resumed.params.room,ROOM);
-  assert.equal(saved().length,2);
+  assert.equal(bob.params.user,BOB);
   assert.ok(bob.apply(s=>control(s,true,0)));
   await eventually(()=>alice.state.playback?.playing);
   assert.ok(alice.apply(s=>control(s,false,700)));
   await eventually(()=>!bob.state.playback?.playing);
   assert.equal(bob.state.playback.ms,700);
-  revoked=true;
-  await eventually(()=>bob.conn===null);
-  await eventually(()=>resumed.conn===null);
+  await eventually(()=>events.some(e=>e.type===PRESENCE_TYPE));
+  assert.equal(notices.length,0);
+  await alice.verify();
+  assert.deepEqual(verified,[ALICE]);
+  calls[1].onLogout();
+  assert.equal(bob.conn,null);
   assert.equal(bob.state.queue.length,0);
-  assert.deepEqual(saved(),[{room:ROOM,user:ALICE,token:"alice_mock"}]);
-  assert.ok(storage.getItem("another-widget"));
-  alice.disconnect();
-  assert.deepEqual(saved(),[]);
-  assert.equal(alice.restore(),null);
-  assert.equal(bob.restore(),null);
+  assert.equal(alice.state.queue.length,1);
+  await alice.logout();
+  assert.deepEqual(logouts,[ALICE]);
+  assert.equal(alice.writable,false);
+  assert.equal(alice.state.queue.length,0);
+});
+
+test("early sync, empty filtered pages, duplicates and cross-room events during startup",async t=>{
+  const state=enqueue(empty(),"https://files.example.org/watch.webm",Date.now(),ALICE);
+  const event={type:EVENT_TYPE,sender:ALICE,event_id:"$queue",room_id:ROOM,
+    content:{v:1,widget:"watch-together",client:"test",kind:"update",state}};
+  const pages=[];
+  const {make,calls}=setup(t,options=>{
+    options.onEvent(event);
+    return {
+      userId:ALICE,roomId:ROOM,encrypted:true,close(){},
+      request:async()=>Response.json({membership:"join"}),
+      send:async()=>({event_id:"$ack"}),
+      history:async({from,limit})=>{
+        if(limit===50) return {chunk:[]};
+        pages.push(from);
+        return from?{chunk:[event]}:{chunk:[],end:"next"};
+      },
+    };
+  });
+  const a=make();
+  await a.login();
+  await eventually(()=>a.writable);
+  const otherState=enqueue(state,"https://files.example.org/other.webm");
+  calls[0].onEvent({...event,event_id:"$spoof",room_id:"!other",content:{...event.content,state:otherState}});
+  calls[0].onEvent({...event,content:{...event.content,state:otherState}});
+  assert.equal(a.state.queue.length,1);
+  assert.deepEqual(pages,[undefined,"next"]);
+});
+
+test("failed encrypted sends roll back optimistic changes and never retry in plaintext",async t=>{
+  const types=[];
+  const {make,notices}=setup(t,()=>({
+    userId:ALICE,roomId:ROOM,encrypted:true,close(){},
+    request:async()=>Response.json({membership:"join"}),
+    history:async()=>({chunk:[]}),
+    async send(type,body) {types.push(body.kind);throw new Error("Missing session keys");},
+  }));
+  const a=make();
+  await a.login();
+  await eventually(()=>a.writable);
+  assert.ok(a.apply(s=>enqueue(s,"https://files.example.org/watch.webm")));
+  await eventually(()=>!a.pending.length);
+  assert.equal(a.state.queue.length,0);
+  assert.deepEqual(types,["hello","update"]);
+  assert.equal(notices.length,1);
+});
+
+test("plain rooms still use SDK; reconnect and stale callback cannot cross sessions",async t=>{
+  const {make,calls}=setup(t,()=>({
+    userId:ALICE,roomId:ROOM,encrypted:false,close(){},
+    request:async()=>Response.json({membership:"join"}),
+    history:async()=>({chunk:[]}),
+    async send(){return {event_id:"$ack"};},
+  }));
+  const a=make();
+  await a.login();
+  await eventually(()=>a.writable);
+  a.disconnect();
+  await a.login();
+  await eventually(()=>a.writable);
+  calls[0].onLogout();
+  assert.ok(a.writable);
+  a.apply(s=>enqueue(s,"https://videos.example/foo.mp4"));
+  await eventually(()=>a.committed.queue.length===1);
 });

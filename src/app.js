@@ -72,32 +72,57 @@ const params = widgetParams(location.href);
 const profiles = new Map();
 let viewers = [], drag = null;
 const session = new Session(params,{render,status,notify,viewers:renderViewers,onConnection:updateAuth});
-let signedIn=false;
+let signedIn=false, authenticating=false;
 function authOpen(open) {
   show("authPanel",open);
-  show("authRoomLabel",!params.room);
+  show("authForm",!params.room);
 }
 function updateAuth(connected,error) {
   signedIn=connected;
   el("authToggle").textContent=connected?"Выйти":"Войти";
+  el("authToggle").title=connected?"Выйти из общего сеанса виджетов Matrix":"Войти в Matrix";
   show("authToggle",true);
+  show("verify",connected);
   el("authError").textContent=error||"";
-  authOpen(!connected && (Boolean(error)||Boolean(params.room)));
+  authOpen(!connected && Boolean(error));
 }
-el("authToggle").onclick=()=>signedIn ? session.disconnect() : authOpen(el("authPanel").hidden);
-el("authForm").onsubmit=async e=>{
-  e.preventDefault();
-  if(el("authSubmit").disabled) return;
-  const token=el("authToken").value;
-  el("authToken").value="";
-  el("authSubmit").disabled=true;
+async function connect() {
+  if (authenticating || signedIn) return;
+  authenticating=true;
+  el("authSubmit").disabled=el("authToggle").disabled=true;
+  el("authToggle").textContent="Вход…";
   el("authError").textContent="";
-  try { await session.login(token,el("authRoom").value); }
-  catch(err) { el("authError").textContent=err.message; }
-  finally { el("authSubmit").disabled=false; }
+  try {
+    await session.login(el("authRoom").value);
+    if (signedIn && !params.room) {
+      // Preserve the manually selected room on reload; never credentials.
+      const hash=new URLSearchParams({roomId:session.params.room});
+      if (params.widget) hash.set("widgetId",params.widget);
+      if (params.user) hash.set("userId",params.user);
+      try { history.replaceState(null,"","#/?"+hash); }
+      catch { /* An embedded WebView may disallow updating browser history. */ }
+    }
+  } catch(err) { updateAuth(false,err.code==="M_CANCELLED"?"":err.message||"Не удалось войти в Matrix."); }
+  finally {
+    el("authSubmit").disabled=el("authToggle").disabled=false;
+    authenticating=false;
+  }
+}
+el("authToggle").onclick=async()=>{
+  if (!signedIn) return params.room ? connect() : authOpen(el("authPanel").hidden);
+  el("authToggle").disabled=true;
+  try { await session.logout(); }
+  catch { notify("Сервер не подтвердил выход. Проверь сеансы в Element."); }
+  finally { el("authToggle").disabled=false; }
 };
+el("verify").onclick=async()=>{
+  el("verify").disabled=true;
+  try { await session.verify(); }
+  catch { notify("Не удалось подтвердить сеанс Matrix."); }
+  finally { el("verify").disabled=false; }
+};
+el("authForm").onsubmit=e=>{ e.preventDefault(); void connect(); };
 updateAuth(false);
-authOpen(true);
 if (/iP(ad|hone|od)/.test(navigator.userAgent) || (navigator.platform==="MacIntel" && navigator.maxTouchPoints>1)) {
   show("deviceVolume",true);
 }
@@ -203,7 +228,7 @@ function renderViewers(list,authors) {
     for (const p of authors) profiles.set(p.id,p);
     el("list").querySelectorAll(".byline").forEach(authorLabel);
   }
-  const max = innerWidth<366 ? 3 : innerWidth<511 ? 5 : 7;
+  const max = innerWidth<345 ? 2 : innerWidth<393 ? 3 : innerWidth<480 ? 4 : innerWidth<610 ? 5 : 7;
   const visible = list.length>max ? list.slice(0,max-1) : list;
   const label = p=>p.name===p.id ? p.id : p.name+" · "+p.id;
   const nodes=visible.map(p=>{
@@ -454,9 +479,6 @@ function resumeAfterBackground() {
 document.addEventListener("visibilitychange",resumeAfterBackground);
 window.addEventListener("pageshow",resumeAfterBackground);
 render(session.state);
-const restoring=session.restore();
-if (restoring) {
-  authOpen(false);
-  restoring.catch(err=>updateAuth(false,err.message));
-}
+if (params.room) void connect();
+window.addEventListener("hashchange",()=>location.reload());
 setInterval(()=>{player.tick();updateTime();},350);

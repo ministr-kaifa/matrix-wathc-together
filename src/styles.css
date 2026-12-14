@@ -191,7 +191,11 @@ tr.dragging,tr.dragging .grip {cursor:grabbing}
 .auth-panel [hidden] { display: none; }
 #authForm label { display: grid; gap: 4px; flex: 1 1 180px; min-width: 0; font-size: 13px; }
 #authForm input { font: inherit; font-size: 16px; height: 44px; padding: 0 10px; min-width: 0; width: 100%; color: #fff; background: #141215; border: 0; border-radius: 8px; }
-#authForm button, #authToggle { min-height: 44px; padding-inline: 12px; }
+#authForm button { min-height: 44px; padding-inline: 12px; }
+#authToggle { min-height: 44px; padding-inline: 4px; }
+#verify { color: var(--subtle); }
+#verify:hover { color: var(--ink); }
+@media (max-width:480px) { .top-actions { gap:4px; } #verify { width:32px; } }
 #authError { margin: 8px 0 0; color: #ff9aaf; font-size: 13px; }
 #authError:empty { display: none; }
 #authToggle { border: 0; background: transparent; color: inherit; cursor: pointer; font: inherit; font-size: 13px; }

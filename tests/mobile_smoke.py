@@ -1,28 +1,34 @@
-"""Element desktop iframe and mobile smoke with synthetic Matrix and YouTube."""
+"""Browser contract tests. Set FIXTURE_* to also run against a disposable local Synapse."""
+import asyncio
+import html
+import json
+import mimetypes
 import os
-import pathlib
-import threading
+from pathlib import Path
+import re
 import time
-from functools import partial
-from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import unquote, urlencode, urlsplit
 
-from playwright.sync_api import sync_playwright
+from playwright.async_api import async_playwright
 
-root = pathlib.Path(__file__).resolve().parents[1]
-server = ThreadingHTTPServer(("127.0.0.1", 0), partial(SimpleHTTPRequestHandler, directory=root / "dist"))
-threading.Thread(target=server.serve_forever, daemon=True).start()
-app = os.environ.get("WATCH_TEST_URL", f"http://127.0.0.1:{server.server_port}/")
+root = Path(__file__).resolve().parents[1] / "dist"
+app = "https://watch.test/matrix-wathc-together/"
 origin = "https://zverevo.bazagon.link"
-room = "!phone:test.example"
-updates = []
-encrypted = {"type":"m.room.encryption", "state_key":"", "content":{"algorithm":"m.megolm.v1.aes-sha2"}}
+host = "https://element.test/"
 allowed = {"io.github.ministr_kaifa.watch_together.v1", "io.github.ministr_kaifa.watch_together.presence.v1"}
-revoked = set()
-users = {"Bearer mock_alice": "@alice:test.example", "Bearer mock_bob": "@bob:test.example"}
-cors = {
-    "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Methods": "GET,PUT,OPTIONS",
-    "Access-Control-Allow-Headers": "authorization,content-type",
-}
+fixture = os.getenv("FIXTURE_HOME")
+if fixture:
+    import httpx
+    if not re.fullmatch(r"http://127\.0\.0\.1:[0-9]+", fixture):
+        raise ValueError("This test accepts only a disposable Synapse on loopback")
+    rooms = json.loads(Path(os.environ["FIXTURE_RESULT"]).read_text())
+    users = [os.environ["FIXTURE_ALICE"], os.environ["FIXTURE_BOB"]]
+    password = os.environ["FIXTURE_PASSWORD"]
+else:
+    rooms = {"encrypted": "!phone:test.example", "plaintext": "!plain:test.example"}
+    users = ["@alice:test.example", "@bob:test.example"]
+    password = "smoke-test-only"
+
 youtube_stub = """
 window.YT = {Player: function(frame, spec) {
   try { parent.document.body; window.bridgeIsolated = false; }
@@ -37,134 +43,169 @@ window.YT = {Player: function(frame, spec) {
 window.onYouTubeIframeAPIReady();
 """
 
-def mock_matrix(route, request):
-    if request.method == "OPTIONS":
-        route.fulfill(status=204, headers=cors)
-        return
-    assert "mock_" not in request.url
-    account = users[request.headers["authorization"]]
-    if account in revoked:
-        route.fulfill(status=401, json={"errcode":"M_UNKNOWN_TOKEN"}, headers=cors)
-        return
-    path = request.url.split("?")[0]
-    if path.endswith("/whoami"):
-        payload = {"user_id": account}
-    elif "/state/m.room.member/" in path:
-        payload = {"membership": "join", "displayname": account[1:].split(":")[0].title()}
-    elif path.endswith("/messages"):
-        payload = {"chunk": list(reversed(updates))}
-    elif path.endswith("/sync"):
-        from urllib.parse import urlparse, parse_qs
-        since = int(parse_qs(urlparse(request.url).query).get("since", ["0"])[0])
-        payload = {"next_batch": str(len(updates)), "rooms": {"join": {
-            room: {"state": {"events":[encrypted]}, "timeline": {"events": updates[since:]}}}}}
-    elif "/send/" in path:
-        assert path.split("/send/",1)[1].split("/")[0] in allowed
-        assert request.method == "PUT" and "mock_" not in request.post_data
-        event_id = f"$mock{len(updates)}"
-        updates.append({"type": path.split("/send/",1)[1].split("/")[0], "event_id": event_id,
-                        "sender": account, "content": request.post_data_json, "origin_server_ts": int(time.time()*1000)})
-        payload = {"event_id": event_id}
-    else:
-        raise AssertionError(path)
-    route.fulfill(json=payload, headers=cors)
+# No actual credentials and no Matrix traffic in the standalone adapter test.
+session_stub = """
+export async function openMatrixSession(options) {
+  const {roomId,userId,types,onEvent,onLogout}=options;
+  const key='smoke:'+userId;
+  if (!localStorage.getItem(key)) {
+    const field=document.createElement('input');
+    field.type='password';
+    document.body.prepend(field);
+    await new Promise(resolve=>field.addEventListener('keydown',e=>{if(e.key==='Enter')resolve();}));
+    field.remove();
+    localStorage.setItem(key,'synthetic');
+  }
+  let since=0, busy=false;
+  const id=setInterval(async()=>{
+    if (busy) return;
+    busy=true;
+    const rows=await window.historySlice(since);
+    for(const row of rows) {
+      since++;
+      if (row.room_id===roomId && types.includes(row.type)) onEvent(row);
+    }
+    busy=false;
+  },50);
+  return {
+    roomId,userId,encrypted:roomId==='!phone:test.example',
+    request:async()=>Response.json({membership:'join',displayname:userId.slice(1).split(':')[0]}),
+    history:async()=>({chunk:(await window.historySlice(0)).filter(e=>e.room_id===roomId).reverse()}),
+    send:(type,content)=>window.sendToRoom({type,content,sender:userId,room_id:roomId}),
+    verify(){document.body.dataset.verified='called';},
+    logout(){localStorage.removeItem(key);onLogout();},close(){clearInterval(id);}
+  };
+}
+"""
 
-def desktop_iframe(browser, block_storage=False):
-    context = browser.new_context(viewport={"width":1280, "height":820})
-    context.route(origin+"/**", mock_matrix)
-    if block_storage:
-        context.add_init_script("""Object.defineProperty(window, 'localStorage', {
-            get() { throw new DOMException('Storage blocked', 'SecurityError'); }
-        })""")
-    # Match the sandbox used by Element Web's AppTile on a different origin.
-    flags = ("allow-forms allow-popups allow-popups-to-escape-sandbox "
-             "allow-same-origin allow-scripts allow-presentation allow-downloads")
-    widget=app
-    if app.startswith("http://127.0.0.1:"):
-        # Keep both mocked origins HTTPS without reaching from a public origin into localhost.
-        widget="https://watch.test/"
-        for asset in (root/"dist").iterdir():
-            if asset.is_file():
-                url=widget+("" if asset.name=="index.html" else asset.name)
-                context.route(url,lambda r,req,asset=asset:r.fulfill(path=asset))
-    src = widget+"#/?roomId=%21phone%3Atest.example&amp;userId=%40alice%3Atest.example&amp;widgetId=watch-together"
-    host = "https://element.test/"
-    context.route(host, lambda r:r.fulfill(content_type="text/html",body=(
-        f'<iframe src="{src}" sandbox="{flags}" width="960" height="700"></iframe>')))
-    page=context.new_page()
-    page.set_default_timeout(12000)
-    page.goto(host)
-    frame=page.frame_locator("iframe")
-    field=frame.locator("#authToken")
-    field.wait_for()
-    assert field.get_attribute("type")=="password"
-    assert frame.locator("#authRoom").is_hidden()
-    assert frame.locator("#external,a[target=_blank]").count()==0
-    assert page.evaluate("document.querySelector('iframe').contentDocument===null")
-    field.fill("mock_alice")
-    frame.locator("#authSubmit").click()
-    frame.locator("#submit:enabled").wait_for()
-    assert field.input_value()==""
-    assert len(context.pages)==1 and "mock_" not in page.frames[1].url
-    page.reload()
-    if block_storage:
-        field.wait_for()
-        assert frame.locator("#submit").is_disabled()
-    else:
-        frame.locator("#submit:enabled").wait_for()
-        assert frame.locator("#authPanel").is_hidden()
-        frame.locator("#authToggle").click()
-        field.wait_for()
-        page.reload()
-        field.wait_for()
-        assert frame.locator("#submit").is_disabled()
-    context.close()
+events, errors, sends, logins = [], [], [], []
 
-with sync_playwright() as p:
-    browser = p.chromium.launch(executable_path=os.environ.get("CHROMIUM"), headless=True)
-    desktop_iframe(browser)
-    desktop_iframe(browser, block_storage=True)
-    print("Element desktop iframe login, restore, logout, blocked-storage fallback: OK")
-    contexts = [
-        browser.new_context(**{k:v for k,v in p.devices["iPhone 13"].items() if k != "default_browser_type"}),
-        browser.new_context(viewport={"width":320,"height":620}, is_mobile=True, has_touch=True, device_scale_factor=2),
-    ]
-    pages=[]
-    for context,user in zip(contexts,["alice","bob"]):
-        context.route(origin+"/**", mock_matrix)
-        context.route("https://www.youtube.com/iframe_api",lambda r:r.fulfill(body=youtube_stub,content_type="text/javascript"))
-        context.route("https://www.youtube-nocookie.com/**",lambda r:r.fulfill(body="<!doctype html><title>Player</title>",content_type="text/html"))
-        context.route("https://www.youtube.com/oembed**",lambda r:r.fulfill(json={"title":"Test video"},headers={"Access-Control-Allow-Origin":"*"}))
-        context.route("https://i.ytimg.com/**",lambda r:r.abort())
-        page=context.new_page()
-        page.set_default_timeout(12000)
-        page.goto(app+"#/?roomId=%21phone%3Atest.example")
-        assert page.locator("#copy,#install,#poster").count()==0
-        assert page.locator("#stage").evaluate("""e => {
-            const s=getComputedStyle(e);
-            return s.backgroundImage==='none' && s.backgroundColor!==getComputedStyle(document.body).backgroundColor;
-        }""")
-        page.locator("#authToken").fill("mock_"+user)
-        page.locator("#authSubmit").click()
-        page.locator("#submit:enabled").wait_for()
-        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
-        assert page.locator("#authPanel").is_hidden()
-        assert "mock_" not in page.url
-        assert page.evaluate("""token=>Object.entries(localStorage).some(([k,v])=>k.startsWith('watch-together:') && JSON.parse(v).token===token)
-            && !Object.values(sessionStorage).some(v=>v.includes(token))""", "mock_"+user)
-        assert page.locator("#authToken").input_value()==""
-        page.reload()
-        page.locator("#submit:enabled").wait_for()
-        assert page.locator("#authPanel").is_hidden()
-        assert page.locator("#authToggle").inner_text()=="Выйти"
-        pages.append(page)
-    a,b=pages
-    # A direct visit and an ordinary (non-opaque) iframe must not load the SDK.
-    direct=contexts[0].new_page()
-    direct.goto(app+"youtube.html#v=M7lc1UVf-VE")
-    assert direct.evaluate("!window.YT && !document.querySelector('script[src*=iframe_api]')")
-    direct.close()
-    assert a.evaluate("""async () => {
+
+def emit(event):
+    assert event["type"] in allowed
+    event.update(event_id=f"$test{len(events)}", origin_server_ts=int(time.time()*1000))
+    events.append(event)
+    return {"event_id": event["event_id"]}
+
+
+async def start(browser, client, user, room_kind="encrypted", desktop=False, width=320):
+    room_id = rooms[room_kind]
+    url = app + "#/?" + urlencode(dict(roomId=room_id, userId=user, widgetId="watch-together", matrix_base_url=origin))
+    context = await browser.new_context(
+        viewport={"width": 1200 if desktop else width, "height": 820},
+        is_mobile=not desktop, has_touch=not desktop)
+    if not fixture:
+        await context.expose_function("historySlice", lambda since: events[since:])
+        await context.expose_function("sendToRoom", emit)
+    flags = "allow-forms allow-popups allow-popups-to-escape-sandbox allow-same-origin allow-scripts allow-presentation allow-downloads"
+
+    async def route_request(route, request):
+        target = request.url
+        try:
+            assert password not in target and "access_token=" not in target
+            if target.startswith(origin + "/"):
+                assert fixture, "unexpected direct Matrix request outside SDK"
+                suffix = target[len(origin):]
+                path = unquote(urlsplit(suffix).path)
+                assert path.startswith("/_matrix/")
+                if request.method == "POST" and path.endswith("/login"):
+                    logins.append(user)
+                if request.method == "PUT" and "/send/" in path:
+                    event_type = path.split("/send/",1)[1].split("/")[0]
+                    assert f"/rooms/{room_id}/" in path
+                    if room_kind=="encrypted":
+                        assert event_type=="m.room.encrypted", "plaintext fallback"
+                        payload = request.post_data_json
+                        assert payload["algorithm"]=="m.megolm.v1.aes-sha2" and payload["ciphertext"]
+                        assert set(payload)<={"algorithm", "ciphertext", "session_id", "sender_key", "device_id"}
+                        assert "youtu.be" not in request.post_data
+                    else:
+                        assert event_type in allowed
+                    sends.append((room_kind, event_type))
+                headers = {k:v for k,v in request.headers.items() if k in ("authorization","content-type")}
+                response = await client.request(request.method,fixture+suffix,headers=headers,content=request.post_data_buffer)
+                return await route.fulfill(status=response.status_code, body=response.content, headers={
+                    "Content-Type": response.headers.get("content-type","application/json"),
+                    "Access-Control-Allow-Origin":"*","Access-Control-Allow-Headers":"authorization,content-type",
+                    "Access-Control-Allow-Methods":"GET,POST,PUT,OPTIONS,DELETE",
+                })
+            assert "authorization" not in request.headers and password not in (request.post_data or "")
+            if target==host:
+                return await route.fulfill(content_type="text/html",body=(
+                    f'<iframe src="{html.escape(url)}" sandbox="{flags}" width="960" height="700"></iframe>'))
+            if target.startswith(app):
+                name = urlsplit(target[len(app):]).path or "index.html"
+                if not fixture and name=="matrix/session.js":
+                    return await route.fulfill(body=session_stub,content_type="text/javascript")
+                asset = (root/name).resolve()
+                if not asset.is_relative_to(root) or not asset.is_file():
+                    return await route.fulfill(status=404,body="")
+                return await route.fulfill(path=asset,content_type=mimetypes.guess_type(name)[0] or "application/octet-stream")
+            if target=="https://www.youtube.com/iframe_api":
+                return await route.fulfill(body=youtube_stub,content_type="text/javascript")
+            if target.startswith("https://www.youtube-nocookie.com/"):
+                return await route.fulfill(content_type="text/html",body="<title>Player</title>")
+            if target.startswith("https://www.youtube.com/oembed"):
+                return await route.fulfill(json={"title":"Test video"},headers={"Access-Control-Allow-Origin":"*"})
+            if target.startswith("https://i.ytimg.com/") or target.endswith("/favicon.ico"):
+                return await route.abort()
+            raise AssertionError("Unexpected external resource")
+        except AssertionError as error:
+            errors.append(str(error))
+            await route.abort()
+        except Exception as error:
+            if not page.is_closed() and "has been closed" not in str(error):
+                errors.append("route: "+type(error).__name__)
+            try:
+                await route.abort()
+            except Exception:
+                pass
+
+    await context.route("**/*",route_request)
+    page=await context.new_page()
+    page.set_default_timeout(20000)
+    page.on("pageerror",lambda exc:errors.append("pageerror: "+type(exc).__name__))
+    await page.goto(host if desktop else url)
+    frame = page.frame_locator("iframe").first if desktop else page
+    assert await frame.locator("#copy,#install,#poster,#authToken,a[target=_blank]").count()==0
+    assert await frame.locator("#stage").evaluate("""e => {
+        const s=getComputedStyle(e);
+        return s.backgroundImage==='none' && s.backgroundColor!==getComputedStyle(document.body).backgroundColor;
+    }""")
+    if desktop:
+        assert await page.evaluate("document.querySelector('iframe').contentDocument===null")
+    field=frame.locator("input[type=password]:visible").first
+    await field.wait_for()
+    await field.fill(password)
+    await field.press("Enter")
+    await frame.locator("#submit:enabled").wait_for()
+    assert await frame.locator("#verify").is_visible()
+    assert len(context.pages)==1
+    assert await frame.locator("body").evaluate("e=>e.ownerDocument.documentElement.scrollWidth <= e.ownerDocument.defaultView.innerWidth")
+    return context,page,frame
+
+
+async def run(browser,client):
+    ca,pa,a = await start(browser,client,users[0],desktop=True)
+    assert not errors, errors
+    if not fixture:
+        await a.locator("#verify").click()
+        await a.locator("body[data-verified=called]").wait_for()
+    # Alice shares the first video before Bob signs in. A new Megolm device
+    # cannot assume access to earlier messages; hello/sync must catch it up.
+    await a.locator("#viewers .avatar").first.wait_for()
+    await a.locator("#url").fill("https://youtu.be/M7lc1UVf-VE")
+    await a.locator("#submit").click()
+    await a.locator("#play:enabled").wait_for()
+    cb,pb,b = await start(browser,client,users[1])
+    await b.locator("#viewers .avatar").first.wait_for()
+    await b.locator("#list tr.current").wait_for()
+    # A direct visit and an ordinary (non-opaque) iframe must not load the YouTube SDK.
+    direct=await cb.new_page()
+    await direct.goto(app+"youtube.html#v=M7lc1UVf-VE")
+    assert await direct.evaluate("!window.YT && !document.querySelector('script[src*=iframe_api]')")
+    await direct.close()
+    assert await pb.evaluate("""async () => {
         const f=document.createElement('iframe');
         f.src='./youtube.html#v=M7lc1UVf-VE';
         const loaded=new Promise(resolve=>{f.onload=resolve;});
@@ -176,36 +217,66 @@ with sync_playwright() as p:
         f.remove();
         return clean;
     }""")
-    a.locator("#url").fill("https://youtu.be/M7lc1UVf-VE")
-    a.locator("#submit").click()
-    b.locator("#list tr.current").wait_for()
-    for page in pages:
-        page.locator("#play:enabled").wait_for()
+    for page,frame in ((pa,a),(pb,b)):
+        await frame.locator("#play:enabled").wait_for()
         bridge=next(f for f in page.frames if "youtube.html" in f.url)
-        assert bridge.evaluate("window.bridgeIsolated") is True
-    b.locator("#play").click()
-    a.locator('#play[aria-label="Пауза"]').wait_for()
-    a.locator("#play").click()
-    b.locator('#play[aria-label="Воспроизвести"]').wait_for()
-    a.locator("#volume").evaluate("(e) => {e.value=20;e.dispatchEvent(new Event('input',{bubbles:true}));}")
-    assert b.locator("#volume").input_value()=="70"
-    a.locator("#authToggle").click()
-    a.locator("#authToken").wait_for()
-    assert a.evaluate("!Object.values(localStorage).some(v=>v.includes('mock_'))")
-    a.reload()
-    a.locator("#authToken").wait_for()
-    assert a.locator("#submit").is_disabled()
-    revoked.add("@bob:test.example")
-    b.locator("#authToken").wait_for()
-    assert b.evaluate("!Object.values(localStorage).some(v=>v.includes('mock_'))")
-    assert {e["type"] for e in updates}==allowed
-    # A rejected session on startup must not leave the stale token on disk.
-    b.evaluate("""() => localStorage.setItem(
-        'watch-together:matrix:v1:'+JSON.stringify(['https://zverevo.bazagon.link','!phone:test.example','','watch-together']),
-        JSON.stringify({user:'@bob:test.example',room:'!phone:test.example',token:'mock_bob'}))""")
-    b.reload()
-    b.locator("#authError:not(:empty)").wait_for()
-    assert b.evaluate("!Object.values(localStorage).some(v=>v.includes('mock_'))")
-    browser.close()
-server.shutdown()
-print("Mobile token restore, logout, HTTP 401, encrypted-room queue, isolated YouTube, pause and volume: OK")
+        assert await bridge.evaluate("window.bridgeIsolated")
+    await b.locator("#play").click()
+    await a.locator('#play[aria-label="Пауза"]').wait_for()
+    await a.locator("#play").click()
+    await b.locator('#play[aria-label="Воспроизвести"]').wait_for()
+    await a.locator("#volume").evaluate("(e) => {e.value=20;e.dispatchEvent(new Event('input',{bubbles:true}));}")
+    assert await b.locator("#volume").input_value()=="70"
+    await b.locator("#url").fill("https://youtu.be/ZxYzAbCdE12")
+    await b.locator("#submit").click()
+    await a.locator("#list tr.planned").wait_for()
+    await a.locator("#url").fill("https://youtu.be/AbCdEfGhIj3")
+    await a.locator("#submit").click()
+    await b.locator("#list tr.planned").nth(1).wait_for()
+    before = await b.locator("#list tr.planned").first.get_attribute("data-id")
+    await b.locator("#list .grip").first.press("ArrowDown")
+    await a.locator(f'#list tr.planned[data-id="{before}"]:nth-child(2)').wait_for()
+    await a.locator("#next").click()
+    await b.locator("#list tr.watched").wait_for()
+    for page,frame in ((pa,a),(pb,b)):
+        await page.reload()
+        await frame.locator("#submit:enabled").wait_for()
+        await frame.locator("#list tr.watched").wait_for()
+        assert await frame.locator("#verify").is_visible()
+        assert await frame.locator("#authToggle").inner_text()=="Выйти"
+    if fixture:
+        assert len(logins)==2 and len(sends)>=7, (len(logins),len(sends))
+    else:
+        assert {e["type"] for e in events}==allowed
+    await a.locator("#authToggle").click()
+    await a.locator("#authToggle:enabled").wait_for()
+    await pa.reload()
+    await a.locator("input[type=password]:visible").first.wait_for()
+    assert await a.locator("#submit").is_disabled()
+    await ca.close()
+    await cb.close()
+    cc,pc,c=await start(browser,client,users[0],room_kind="plaintext",width=390)
+    await c.locator("#url").fill("https://youtu.be/M7lc1UVf-VE")
+    await c.locator("#submit").click()
+    await c.locator("#viewers .avatar").first.wait_for()
+    if fixture:
+        assert ("plaintext","io.github.ministr_kaifa.watch_together.v1") in sends
+    await cc.close()
+    assert not errors, errors
+    print("OK: desktop iframe, mobile, session restore, encrypted queue and control, ordering, local volume, logout, plain room, isolated YouTube.")
+
+
+async def main():
+    async with async_playwright() as p:
+        browser = await p.chromium.launch(executable_path=os.environ.get("CHROMIUM"), headless=True, args=["--host-resolver-rules=MAP * ~NOTFOUND"])
+        client = httpx.AsyncClient(timeout=65,trust_env=False) if fixture else None
+        try:
+            await run(browser,client)
+        finally:
+            await browser.close()
+            if client:
+                await client.aclose()
+
+
+if __name__=="__main__":
+    asyncio.run(main())

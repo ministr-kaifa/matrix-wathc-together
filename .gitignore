@@ -2,3 +2,5 @@
 /node_modules/
 *.log
 __pycache__/
+
+/matrix/node_modules/
